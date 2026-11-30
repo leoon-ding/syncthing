@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	native "github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/relay/protocol"
 	"io"
@@ -39,7 +40,7 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 		return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}
 	}
 	serverCert, clientCert := cert(), cert()
-	for _, mode := range []string{"cancel-drain", "issuer-clock-ahead", "issuer-clock-ahead-renewal", "wrong-pin", "renewal-failure", "renewal-rejected", "automatic-renewal", "cancel-renewal", "renewal-deadline"} {
+	for _, mode := range []string{"cancel-drain", "silent-relay", "issuer-clock-ahead", "issuer-clock-ahead-renewal", "wrong-pin", "renewal-failure", "renewal-temporary-expiry", "renewal-rejected", "automatic-renewal", "cancel-renewal", "renewal-deadline"} {
 		badPin := mode == "wrong-pin"
 		t.Run(mode, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -48,6 +49,7 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 			}
 			defer listener.Close()
 			ready := make(chan struct{})
+			joined := make(chan struct{})
 			renewed := make(chan struct{})
 			issuerEntered := make(chan struct{})
 			serverDone := make(chan error, 1)
@@ -145,6 +147,9 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 			calls := 0
 			cl, err := NewPrivateClient(uri, []tls.Certificate{clientCert}, time.Second, func(permitCtx context.Context) (protocol.PermitToken, error) {
 				calls++
+				if mode == "renewal-temporary-expiry" && calls > 1 {
+					return "", transientPermitTestError{}
+				}
 				if mode == "renewal-failure" && calls > 1 {
 					return "", errors.New("injected issuer failure")
 				}
@@ -154,7 +159,7 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 					return "", permitCtx.Err()
 				}
 				ttl := 60 * time.Second
-				if mode == "renewal-deadline" {
+				if mode == "renewal-deadline" || mode == "renewal-temporary-expiry" {
 					ttl = 2 * time.Second
 				}
 				if mode == "automatic-renewal" {
@@ -165,9 +170,16 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 					issued = issued.Add(time.Hour)
 				}
 				return testJoinPermit(issued, ttl), nil
-			})
+			}, func() { close(joined) })
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "silent-relay" {
+				if cl.(*staticClient).messageTimeout != time.Minute || newStaticClient(uri, nil, nil, time.Second).messageTimeout != 2*time.Minute {
+					t.Fatal("private recovery bound changed public relay behavior")
+				}
+				// Exercise real silent TLS I/O and reader drain without a minute-long unit test.
+				cl.(*staticClient).messageTimeout = 100 * time.Millisecond
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -183,7 +195,14 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatal("registration not acknowledged")
 				}
+				select {
+				case <-joined:
+				case <-time.After(3 * time.Second):
+					t.Fatal("Join ACK did not notify listener owner")
+				}
 				switch mode {
+				case "silent-relay":
+					// Keep the socket open without replying to the admitted registration.
 				case "cancel-drain", "issuer-clock-ahead":
 					cancel()
 				case "issuer-clock-ahead-renewal":
@@ -222,7 +241,10 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected stopped or rejected client")
 				}
-				if mode == "renewal-deadline" && !errors.Is(err, context.DeadlineExceeded) {
+				if mode == "silent-relay" && err.Error() != "timed out" {
+					t.Fatalf("silent relay was not detected: %v", err)
+				}
+				if (mode == "renewal-deadline" || mode == "renewal-temporary-expiry") && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("issuer was not bounded by permit expiry: %v", err)
 				}
 				if mode == "cancel-renewal" && !errors.Is(err, context.Canceled) {
@@ -230,6 +252,13 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("client did not drain")
+			}
+			if badPin {
+				select {
+				case <-joined:
+					t.Fatal("unverified relay notified ready")
+				default:
+				}
 			}
 			if cl.URI() != nil {
 				t.Fatal("failed registration kept publishing relay")
@@ -253,7 +282,7 @@ func testJoinPermit(now time.Time, ttl time.Duration) protocol.PermitToken {
 
 func TestPrivatePermitRenewalSchedule(t *testing.T) {
 	now := time.Unix(1000, 0)
-	for _, ttl := range []time.Duration{time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute} {
+	for ttl, want := range map[time.Duration]time.Duration{time.Second: 500 * time.Millisecond, 30 * time.Second: 15 * time.Second, 2 * time.Minute: time.Minute, 5 * time.Minute: 200 * time.Second} {
 		expiry, err := privatePermitExpiry(testJoinPermit(now, ttl), now)
 		if err != nil {
 			t.Fatal(err)
@@ -262,7 +291,6 @@ func TestPrivatePermitRenewalSchedule(t *testing.T) {
 		if err != nil || delay <= 0 || delay >= ttl {
 			t.Fatalf("ttl=%v delay=%v err=%v", ttl, delay, err)
 		}
-		want := ttl - min(ttl/2, 30*time.Second)
 		if delay != want {
 			t.Fatalf("got %v want %v", delay, want)
 		}
@@ -351,4 +379,167 @@ func TestPrivateSetupFailureDiagnostics(t *testing.T) {
 	if output.Len() != 0 {
 		t.Fatalf("normal cancellation or legacy client emitted private failure: %s", output.String())
 	}
+}
+
+func TestPrivateRenewalConservativeClockWindow(t *testing.T) {
+	now := time.Unix(1000, 0)
+	expiry := now.Add(295 * time.Second) // Discovery backdates iat by five seconds.
+	for _, skew := range []time.Duration{-5 * time.Second, 0, 5 * time.Second} {
+		delay, err := permitRenewalDelay(expiry, now.Add(skew))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conservative := expiry.Sub(now.Add(delay)) - 5*time.Second
+		if conservative < 90*time.Second || conservative > 100*time.Second {
+			t.Fatalf("clock %s renewed with conservative lifetime %s", skew, conservative)
+		}
+	}
+}
+
+type transientPermitTestError struct{}
+
+func (transientPermitTestError) Error() string   { return "temporary permit issuer loss" }
+func (transientPermitTestError) Temporary() bool { return true }
+
+func TestPrivateRenewalRetriesWithoutBlockingHeartbeat(t *testing.T) {
+	certificate := func() tls.Certificate {
+		pub, key, _ := ed25519.GenerateKey(rand.Reader)
+		template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
+		raw, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}
+	}
+	serverCert, clientCert := certificate(), certificate()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	joined, temporary, blocked, heartbeat, renewed := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	allow := make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
+		tc := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAnyClientCert, NextProtos: []string{protocol.ControlledProtocolName}, MinVersion: tls.VersionTLS12})
+		tc.SetDeadline(time.Now().Add(8 * time.Second))
+		if _, err = protocol.ReadMessage(tc); err != nil {
+			serverDone <- err
+			return
+		}
+		if err = protocol.WriteMessage(tc, protocol.ResponseSuccess); err != nil {
+			serverDone <- err
+			return
+		}
+		select {
+		case <-blocked:
+		case <-ctx.Done():
+			serverDone <- ctx.Err()
+			return
+		}
+		if err = protocol.WriteMessage(tc, protocol.Ping{}); err != nil {
+			serverDone <- err
+			return
+		}
+		msg, err := protocol.ReadMessage(tc)
+		if err == nil {
+			if _, ok := msg.(protocol.Pong); !ok {
+				err = fmt.Errorf("expected heartbeat, got %T", msg)
+			}
+		}
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		close(heartbeat)
+		msg, err = protocol.ReadMessage(tc)
+		if err == nil {
+			if _, ok := msg.(protocol.PrivateJoinRequest); !ok {
+				err = fmt.Errorf("expected renewal, got %T", msg)
+			}
+		}
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		if err = protocol.WriteMessage(tc, protocol.ResponseSuccess); err != nil {
+			serverDone <- err
+			return
+		}
+		close(renewed)
+		_, err = protocol.ReadMessage(tc)
+		serverDone <- err
+	}()
+	pin := native.NewDeviceID(serverCert.Certificate[0])
+	uri, _ := url.Parse("relay://" + listener.Addr().String() + "?id=" + pin.String())
+	calls := 0
+	cl, err := NewPrivateClient(uri, []tls.Certificate{clientCert}, time.Second, func(call context.Context) (protocol.PermitToken, error) {
+		calls++
+		if calls == 2 {
+			close(temporary)
+			return "", transientPermitTestError{}
+		}
+		if calls == 3 {
+			close(blocked)
+			select {
+			case <-allow:
+			case <-call.Done():
+				return "", call.Err()
+			}
+		}
+		return testJoinPermit(time.Now(), 60*time.Second), nil
+	}, func() { close(joined) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	renew := make(chan time.Time, 1)
+	done := make(chan error, 1)
+	go func() { done <- cl.(*staticClient).serveWithRenewal(ctx, renew) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("client worker did not drain")
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(time.Second):
+			t.Error("server worker did not drain")
+		}
+	}()
+	await := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case err := <-done:
+			done <- err
+			t.Fatalf("registration closed before %s: %v", what, err)
+		case err := <-serverDone:
+			serverDone <- err
+			t.Fatalf("relay failed before %s: %v", what, err)
+		case <-time.After(4 * time.Second):
+			t.Fatal("waiting for", what)
+		}
+	}
+	await(joined, "initial join")
+	renew <- time.Now()
+	await(temporary, "issuer failure")
+	await(blocked, "issuer retry")
+	await(heartbeat, "heartbeat during issuer wait")
+	if cl.URI() == nil {
+		t.Fatal("temporary issuer failure removed healthy registration")
+	}
+	close(allow)
+	await(renewed, "renewed permit")
 }

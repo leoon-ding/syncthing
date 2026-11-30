@@ -207,6 +207,17 @@ func main() {
 		log.Printf("Private relay boot: %s", controlledRelay.boot)
 	}
 
+	managed, e := startManagedRelay(controlledRelay)
+	if e != nil {
+		log.Fatal("managed relay startup failed: ", e)
+	}
+	if managed != nil {
+		defer func() {
+			if e := managed.Close(); e != nil {
+				log.Print("managed relay shutdown incomplete: ", e)
+			}
+		}()
+	}
 	if debug {
 		log.Println("ID:", id)
 	}

@@ -130,7 +130,28 @@ var tlsVersionNames = map[uint16]string{
 // Options contains optional embedding hooks. Zero values preserve standalone
 // behavior. STUNServers is read concurrently and must return an owned snapshot.
 // It controls STUN only; NATEnabled continues to control router port mapping.
+// PrivateRelayRegistration is one borrowed listener. The embedding owner keeps
+// Scope alive while any registration consumer or BEP connection needs it.
+// Ready is called only after authenticated Join succeeds. Done follows listener
+// and invitation drain. Callbacks must not synchronously join this service.
+type PrivateRelayRegistration struct {
+	Key    string
+	Scope  context.Context
+	URI    *url.URL
+	Permit func(context.Context) (relayprotocol.PermitToken, error)
+	Ready  func()
+	Done   func(error)
+}
+
 type Options struct {
+	// PrivateRelays supplies demand-driven registrations, bounded to 16 listeners.
+	PrivateRelays func(context.Context) (PrivateRelayRegistration, error)
+	// PrivateRelayDemand retains the legacy registration in the shared pool.
+	// It returns after the reference ends; the service owns retry and stop.
+	PrivateRelayDemand func(context.Context)
+	// PrivateAdmit pins the listener for an authenticated BEP. Activation is
+	// reported after model attachment; release follows the connection's Closed.
+	PrivateAdmit func(context.Context, protocol.DeviceID, string) (context.Context, func(), func(), error)
 	// SingleWANConnection reserves the embedding run's second per-peer slot for
 	// path upgrades. LAN connections and hosts without this hook keep the
 	// configured multi-connection policy; no persisted configuration changes.
@@ -144,6 +165,7 @@ type Options struct {
 	FolderAdmit             func(context.Context, protocol.DeviceID, string) (context.Context, func(), error)
 	PrivateRelay            func(context.Context) (context.Context, *url.URL, relayprotocol.PermitToken, func(), error)
 	PrivateRenew            func(context.Context, *url.URL) (relayprotocol.PermitToken, error)
+	PrivateFailure          func(protocol.DeviceID, string)
 	PrivateConnect          func(context.Context, protocol.DeviceID, *url.URL) (relayprotocol.PermitToken, error)
 	STUNServers             func() []string
 	// Lookup supplies non-persistent hints in addition to existing discovery.
@@ -218,6 +240,7 @@ type service struct {
 	dialNowDevicesMut sync.Mutex
 
 	privateRelay   *relayListener
+	privateRelays  map[string]*relayListener
 	listenersMut   sync.RWMutex
 	listeners      map[string]genericListener
 	listenerTokens map[string]suture.ServiceToken
@@ -279,7 +302,10 @@ func NewService(cfg config.Wrapper, myID protocol.DeviceID, mdl Model, tlsCfg *t
 	if opts.SingleWANConnection != nil {
 		service.Add(svcutil.AsService(service.serveWANLimit, "native WAN connection limit"))
 	}
-	if opts.PrivateRelay != nil && opts.PrivateRenew != nil {
+	if opts.PrivateRelays != nil {
+		service.Add(svcutil.AsService(service.servePrivateRelayPool, "private native relay pool"))
+	}
+	if opts.PrivateRelayDemand != nil || opts.PrivateRelay != nil && opts.PrivateRenew != nil {
 		service.Add(svcutil.AsService(service.servePrivateRelay, "private native relay"))
 	}
 
@@ -351,6 +377,18 @@ func (s *service) handleConns(ctx context.Context) error {
 			}
 		}()
 	}
+}
+
+func closeOnAdmissionCancellation(ctx context.Context, c internalConn, owner protocol.Connection) func() bool {
+	return context.AfterFunc(ctx, func() {
+		if c.privateRelay != "" {
+			// A revoked assignment must interrupt blocked transport I/O before
+			// graceful BEP close. Otherwise its old slot can reject the healthy
+			// replacement while Close waits for the failed path's write timeout.
+			_ = c.SetDeadline(time.Now())
+		}
+		owner.Close(context.Canceled)
+	})
 }
 
 func (s *service) helloForDevice(remoteID protocol.DeviceID) protocol.Hello {
@@ -441,6 +479,9 @@ func (s *service) handleHellos(ctx context.Context) error {
 			} else {
 				// It's something else - connection reset or whatever
 				slog.WarnContext(ctx, "Failed to exchange Hello messages", remoteID.LogAttr(), slogutil.Address(c.RemoteAddr()), slogutil.Error(err))
+				if c.privateRelay != "" && s.options.PrivateFailure != nil && ctx.Err() == nil {
+					s.options.PrivateFailure(remoteID, c.privateRelay)
+				}
 			}
 			c.Close()
 			continue
@@ -505,6 +546,26 @@ func (s *service) handleHellos(ctx context.Context) error {
 			}
 			admissionCtx = scope
 		}
+		activated := func() {}
+		if c.privateRelay != "" && s.options.PrivateAdmit != nil {
+			scope, ready, done, err := s.options.PrivateAdmit(admissionCtx, remoteID, c.privateRelay)
+			prior := release
+			release = func() {
+				if done != nil {
+					done()
+				}
+				prior()
+			}
+			if err != nil || scope == nil {
+				c.Close()
+				release()
+				continue
+			}
+			admissionCtx = scope
+			if ready != nil {
+				activated = ready
+			}
+		}
 		if admissionCtx.Err() != nil {
 			c.Close()
 			release()
@@ -528,7 +589,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 			}
 		}
 		protoConn := protocol.NewConnectionWithAnnouncement(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, announce, folderAdmit)
-		stopAdmission := context.AfterFunc(admissionCtx, func() { protoConn.Close(context.Canceled) })
+		stopAdmission := closeOnAdmissionCancellation(admissionCtx, c, protoConn)
 		s.admissionMu.Lock()
 		if s.quiescing {
 			s.admissionMu.Unlock()
@@ -553,6 +614,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 		slog.InfoContext(ctx, "Established secure connection", remoteID.LogAttr(), slog.Any("connection", c))
 
 		s.model.AddConnection(protoConn, hello)
+		activated()
 		continue
 	}
 }
@@ -951,7 +1013,11 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
 			continue
 		}
 
-		nextDialAt.set(deviceID, addr, now.Add(dialer.RedialFrequency()))
+		delay := dialer.RedialFrequency()
+		if uri.Scheme == "private-relay" && s.options.PrivateRelays != nil {
+			delay = min(delay, 15*time.Second)
+		}
+		nextDialAt.set(deviceID, addr, now.Add(delay))
 
 		dialTargets = append(dialTargets, dialTarget{
 			addr:     addr,
@@ -1208,6 +1274,11 @@ func (s *service) AllAddresses() []string {
 			addrs = append(addrs, wanAddr.String())
 		}
 	}
+	for _, listener := range s.privateRelays {
+		for _, address := range listener.WANAddresses() {
+			addrs = append(addrs, address.String())
+		}
+	}
 	if s.privateRelay != nil {
 		for _, address := range s.privateRelay.WANAddresses() {
 			addrs = append(addrs, address.String())
@@ -1226,6 +1297,11 @@ func (s *service) ExternalAddresses() []string {
 	for _, listener := range s.listeners {
 		for _, wanAddr := range listener.WANAddresses() {
 			addrs = append(addrs, wanAddr.String())
+		}
+	}
+	for _, listener := range s.privateRelays {
+		for _, address := range listener.WANAddresses() {
+			addrs = append(addrs, address.String())
 		}
 	}
 	if s.privateRelay != nil {
@@ -1376,7 +1452,15 @@ func IsAllowedNetwork(host string, allowed []string) bool {
 
 func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (result internalConn, resultErr error) {
 	started := time.Now()
+	parent := ctx
 	stage := "admission"
+	defer func() {
+		if resultErr != nil && parent.Err() == nil && stage != "admission" && !errors.Is(resultErr, errPrivateRelayPermit) && target.uri != nil && target.uri.Scheme == "private-relay" && s.options.PrivateFailure != nil {
+			address := *target.uri
+			address.Scheme = "relay"
+			s.options.PrivateFailure(target.deviceID, address.String())
+		}
+	}()
 	if s.options.Lookup != nil {
 		defer func() {
 			transport := "other"
@@ -1418,6 +1502,11 @@ func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (res
 		return internalConn{}, err
 	}
 	stage = "dial"
+	if target.uri != nil && target.uri.Scheme == "private-relay" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
 	conn, err := target.Dial(ctx)
 	if err != nil {
 		return conn, err

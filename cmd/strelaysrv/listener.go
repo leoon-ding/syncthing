@@ -343,7 +343,7 @@ func sessionConnectionHandlerTimeout(conn net.Conn, timeout time.Duration) {
 			return
 		}
 
-		if !ses.AddConnection(conn) {
+		if !ses.AddConnection(conn, msg.Key) {
 			if debug {
 				log.Println("Failed to add", conn.RemoteAddr(), "to session", ses)
 			}

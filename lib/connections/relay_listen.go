@@ -117,8 +117,12 @@ func (t *relayListener) handleInvitations(ctx context.Context, clnt client.Relay
 				continue
 			}
 
+			incoming := newInternalConn(tc, connTypeRelayServer, false, t.cfg.Options().ConnectionPriorityRelay)
+			if t.privateClient != nil {
+				incoming.privateRelay = t.uri.String()
+			}
 			select {
-			case t.conns <- newInternalConn(tc, connTypeRelayServer, false, t.cfg.Options().ConnectionPriorityRelay):
+			case t.conns <- incoming:
 			case <-ctx.Done():
 				tc.Close()
 				return
@@ -228,38 +232,13 @@ func (s *service) servePrivateRelay(ctx context.Context) error {
 		ctx = scope
 	}
 
+	runRegistration := s.runLegacyRelay
+	if s.options.PrivateRelayDemand != nil {
+		runRegistration = s.options.PrivateRelayDemand
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
-		scope, uri, token, release, err := s.options.PrivateRelay(ctx)
-		if err == nil && scope != nil && uri != nil {
-			run, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(scope, cancel)
-			first := true
-			cl, e := client.NewPrivateClient(uri, s.tlsCfg.Certificates, 10*time.Second, func(call context.Context) (relayprotocol.PermitToken, error) {
-				if first {
-					first = false
-					return token, nil
-				}
-				return s.options.PrivateRenew(call, uri)
-			})
-			if e == nil {
-				listener := &relayListener{uri: uri, cfg: s.cfg, tlsCfg: s.tlsCfg, conns: s.conns, privateClient: cl}
-				s.listenersMut.Lock()
-				s.privateRelay = listener
-				s.listenersMut.Unlock()
-				_ = listener.serve(run)
-				s.listenersMut.Lock()
-				if s.privateRelay == listener {
-					s.privateRelay = nil
-				}
-				s.listenersMut.Unlock()
-			}
-			stop()
-			cancel()
-		}
-		if release != nil {
-			release()
-		}
+		runRegistration(ctx)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -275,4 +254,112 @@ func (s *service) servePrivateRelay(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func (s *service) runLegacyRelay(ctx context.Context) {
+	scope, uri, token, release, err := s.options.PrivateRelay(ctx)
+	if err == nil && scope != nil && uri != nil {
+		run, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(scope, cancel)
+		first := true
+		cl, e := client.NewPrivateClient(uri, s.tlsCfg.Certificates, 10*time.Second, func(call context.Context) (relayprotocol.PermitToken, error) {
+			if first {
+				first = false
+				return token, nil
+			}
+			return s.options.PrivateRenew(call, uri)
+		})
+		if e == nil {
+			listener := &relayListener{uri: uri, cfg: s.cfg, tlsCfg: s.tlsCfg, conns: s.conns, privateClient: cl}
+			s.listenersMut.Lock()
+			s.privateRelay = listener
+			s.listenersMut.Unlock()
+			_ = listener.serve(run)
+			s.listenersMut.Lock()
+			if s.privateRelay == listener {
+				s.privateRelay = nil
+			}
+			s.listenersMut.Unlock()
+		}
+		stop()
+		cancel()
+	}
+	if release != nil {
+		release()
+	}
+}
+
+// servePrivateRelayPool owns every demand-driven listener and its invitation
+// worker. The embedding owner supplies references, not sockets or BEP handlers.
+func (s *service) servePrivateRelayPool(ctx context.Context) error {
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if s.networkCtx != nil {
+		stop := context.AfterFunc(s.networkCtx, cancel)
+		defer stop()
+	}
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	slots := make(chan struct{}, 16)
+	for run.Err() == nil {
+		request, err := s.options.PrivateRelays(run)
+		if err != nil {
+			return err
+		}
+		if request.Scope == nil || request.Key == "" || len(request.Key) > 256 || request.URI == nil || request.Permit == nil || request.Done == nil {
+			if request.Done != nil {
+				request.Done(errors.New("invalid private relay registration"))
+			}
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-run.Done():
+			request.Done(run.Err())
+			return run.Err()
+		case <-request.Scope.Done():
+			request.Done(request.Scope.Err())
+			continue
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer func() { <-slots }()
+			err := s.servePrivateRegistration(run, request)
+			request.Done(err)
+		}()
+	}
+	return run.Err()
+}
+
+func (s *service) servePrivateRegistration(parent context.Context, request PrivateRelayRegistration) error {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(request.Scope, cancel)
+	defer stop()
+	defer cancel()
+	if request.Scope.Err() != nil {
+		return request.Scope.Err()
+	}
+	uri := *request.URI
+	cl, err := client.NewPrivateClient(&uri, s.tlsCfg.Certificates, 10*time.Second, request.Permit, request.Ready)
+	if err != nil {
+		return err
+	}
+	listener := &relayListener{uri: &uri, cfg: s.cfg, tlsCfg: s.tlsCfg, conns: s.conns, privateClient: cl}
+	s.listenersMut.Lock()
+	if s.privateRelays == nil {
+		s.privateRelays = make(map[string]*relayListener)
+	}
+	if s.privateRelays[request.Key] != nil {
+		s.listenersMut.Unlock()
+		return errors.New("private relay registration already owned")
+	}
+	s.privateRelays[request.Key] = listener
+	s.listenersMut.Unlock()
+	defer func() {
+		s.listenersMut.Lock()
+		delete(s.privateRelays, request.Key)
+		s.listenersMut.Unlock()
+	}()
+	return listener.serve(ctx)
 }
