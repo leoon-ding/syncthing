@@ -892,6 +892,9 @@ func TestManagedExecutionClockFenceSettlesOriginalTCPOutput(t *testing.T) {
 // fault changes only the completion boundary or stored history; production
 // output/credit/settlement code and its normal rate limits stay unchanged.
 func TestManagedExecution64MiBFaults(t *testing.T) {
+	if testing.Short() {
+		t.Skip("64 MiB per direction; runs in the managed relay volume CI step")
+	}
 	for _, scenario := range []string{"partial-write", "late-period-tail", "corrupt-history"} {
 		t.Run(scenario, func(t *testing.T) {
 			const volume, chunk = 64 << 20, 16384
@@ -1036,6 +1039,9 @@ func TestManagedExecution64MiBFaults(t *testing.T) {
 }
 
 func TestManagedExecutionProcessCrashTail(t *testing.T) {
+	if testing.Short() {
+		t.Skip("64 MiB per direction; runs in the managed relay volume CI step")
+	}
 	const volume, chunk = 64 << 20, 16384
 	if path := os.Getenv("LIBSCM_NATIVE_CRASH_DB"); path != "" {
 		m := executionTestOwnerAt(t, path, 256<<20)
