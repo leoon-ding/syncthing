@@ -13,8 +13,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
+	"strconv"
 	"time"
 
 	native "github.com/syncthing/syncthing/lib/protocol"
@@ -136,7 +136,7 @@ func openManagedExecution(path, node, instance string) (*managedExecution, error
 		for rows.Next() {
 			var k [2]string
 			if err = rows.Scan(&k[0], &k[1]); err != nil {
-				rows.Close()
+				rows.Close() //nolint:sqlclosecheck // Release the single SQLite connection before the caller handles the error.
 				return fail(err)
 			}
 			keys = append(keys, k)
@@ -189,12 +189,12 @@ func openManagedExecution(path, node, instance string) (*managedExecution, error
 		var id int64
 		var r managedMeter
 		if rows.Scan(&id, &r.Instance, &r.Period, &r.Unknown) != nil {
-			rows.Close()
+			rows.Close() //nolint:sqlclosecheck // Release the single SQLite connection before the caller handles the error.
 			return fail(errExecutionSealed)
 		}
 		r.Schema = 1
 		r.Node = node
-		r.Block = fmt.Sprint(id)
+		r.Block = strconv.FormatInt(id, 10)
 		r.Resource = "block-" + r.Block
 		r.Direction = "unknown"
 		r.Observed = time.Now().Unix()
@@ -252,15 +252,19 @@ func (m *managedExecution) validate() error {
 		var approved, spent, revision uint64
 		var start, end int64
 		if budgets.Scan(&instance, &period, &approved, &spent, &revision, &start, &end, &digest) != nil || approved > 1<<60 || spent > 1<<60 || revision == 0 || start <= 0 || end <= start || end-start > 86400 || digest != executionBudgetDigest(instance, period, approved, spent, revision, start, end) {
-			budgets.Close()
+			budgets.Close() //nolint:sqlclosecheck // Release the single SQLite connection before the caller handles the error.
 			return errExecutionSealed
 		}
 	}
 	if err = errors.Join(budgets.Err(), budgets.Close()); err != nil {
 		return err
 	}
-	for _, table := range []string{"execution_admissions", "execution_records", "execution_totals"} {
-		rows, err := m.db.Query(`SELECT body,digest FROM ` + table)
+	for _, query := range []string{
+		`SELECT body,digest FROM execution_admissions`,
+		`SELECT body,digest FROM execution_records`,
+		`SELECT body,digest FROM execution_totals`,
+	} {
+		rows, err := m.db.Query(query)
 		if err != nil {
 			return err
 		}
@@ -268,10 +272,10 @@ func (m *managedExecution) validate() error {
 			var body []byte
 			var digest string
 			if rows.Scan(&body, &digest) != nil || executionDigest(body) != digest {
-				rows.Close()
+				rows.Close() //nolint:sqlclosecheck // Release the single SQLite connection before the caller handles the error.
 				return errExecutionSealed
 			}
-			if table == "execution_admissions" {
+			if query == `SELECT body,digest FROM execution_admissions` {
 				var a managedAdmission
 				if managedDecode(body, &a) != nil || !a.valid() {
 					rows.Close()
@@ -292,59 +296,62 @@ func (m *managedExecution) validate() error {
 	return nil
 }
 
-func (m *managedExecution) install(ctx context.Context, a managedAdmission) (string, error) {
+func (m *managedExecution) install(ctx context.Context, a managedAdmission) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !a.valid() || a.Node != m.node || a.Instance != m.instance || !m.live() || !m.admit && !a.RenewOnly || !m.storage(80) {
-		return "", errExecutionSealed
+		return errExecutionSealed
 	}
 	if a.RenewOnly {
 		var active int
 		if m.db.QueryRow(`SELECT count(*) FROM execution_admissions WHERE instance=? AND purpose='join' AND active=1 AND json_extract(body,'$.native_subject')=? AND json_extract(body,'$.subject')=?`, m.instance, a.Native, a.Subject).Scan(&active) != nil || active != 1 {
-			return "", errExecutionSealed
+			return errExecutionSealed
 		}
 	}
-	raw, _ := json.Marshal(a)
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
 	digest := executionDigest(raw)
 	var old []byte
-	err := m.db.QueryRowContext(ctx, `SELECT body FROM execution_admissions WHERE id=?`, a.ID).Scan(&old)
+	err = m.db.QueryRowContext(ctx, `SELECT body FROM execution_admissions WHERE id=?`, a.ID).Scan(&old)
 	if err == nil {
 		if string(old) != string(raw) {
-			return "", errExecutionSealed
+			return errExecutionSealed
 		}
-		return digest, nil
+		return nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+		return err
 	}
 	if a.ExpiresAt <= time.Now().Unix() || a.ExpiresAt > time.Now().Unix()+300 {
-		return "", errExecutionSealed
+		return errExecutionSealed
 	}
 	var count int
 	if m.db.QueryRow(`SELECT count(*) FROM execution_admissions`).Scan(&count) != nil || count >= 32768 {
-		return "", errExecutionSealed
+		return errExecutionSealed
 	}
 	if a.Purpose == "connect" {
 		var node, source, target int
 		if m.db.QueryRow(`SELECT count(*),coalesce(sum(json_extract(body,'$.subject') IN (?,?) OR json_extract(body,'$.target') IN (?,?)),0),coalesce(sum(json_extract(body,'$.subject') IN (?,?) OR json_extract(body,'$.target') IN (?,?)),0) FROM execution_admissions WHERE instance=? AND purpose='connect' AND retired=0 AND (active=1 OR json_extract(body,'$.expires_at')>?)`, a.Subject, a.Subject, a.Subject, a.Subject, a.Target, a.Target, a.Target, a.Target, m.instance, time.Now().Unix()).Scan(&node, &source, &target) != nil || node >= m.capacity || source >= 4 || target >= 4 {
-			return "", errExecutionSealed
+			return errExecutionSealed
 		}
 	}
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer m.rollback(tx)
 	if _, err = tx.ExecContext(ctx, `INSERT INTO execution_admissions VALUES(?,?,?,?,?,?,0,0,1)`, a.ID, a.Command, a.Instance, a.Purpose, raw, digest); err != nil {
-		return "", err
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE execution_meta SET admissions=admissions+1`); err != nil {
-		return "", err
+		return err
 	}
 	if err = m.commit(tx); err != nil {
-		return "", err
+		return err
 	}
-	return digest, nil
+	return nil
 }
 
 func (m *managedExecution) permit(grant protocol.Permit, token protocol.PermitToken) (managedAdmission, error) {
@@ -389,6 +396,7 @@ func (m *managedExecution) Join(grant protocol.Permit, token protocol.PermitToke
 	}
 	return m.commit(tx)
 }
+
 func (m *managedExecution) Leave(id native.DeviceID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -401,6 +409,7 @@ func (m *managedExecution) Leave(id native.DeviceID) {
 	}
 	_ = m.leave(id)
 }
+
 func (m *managedExecution) leave(id native.DeviceID) error {
 	if m.closed {
 		return errExecutionSealed
@@ -412,6 +421,7 @@ func (m *managedExecution) leave(id native.DeviceID) error {
 	m.wake()
 	return nil
 }
+
 func (m *managedExecution) Start(grant protocol.Permit, token protocol.PermitToken) (privateTransfer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

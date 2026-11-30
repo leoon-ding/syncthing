@@ -509,6 +509,7 @@ func (p *privateRelay) shutdown(ctx context.Context) error {
 	}
 	return nil
 }
+
 func (p *privateRelay) abortManagedSessions() {
 	p.mu.Lock()
 	var sessions []*session
@@ -522,6 +523,7 @@ func (p *privateRelay) abortManagedSessions() {
 		s.abort()
 	}
 }
+
 func (p *privateRelay) listen(listener net.Listener, config *tls.Config) {
 	p.mu.Lock()
 	if p.closing || p.listener != nil {

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"syscall"
@@ -250,11 +251,11 @@ func (m *managedExecution) storage(percent int) bool {
 		return false
 	}
 	var stat syscall.Statfs_t
-	if syscall.Statfs(m.path, &stat) != nil {
+	if syscall.Statfs(m.path, &stat) != nil || stat.Bsize <= 0 {
 		return false
 	}
-	available := uint64(stat.Bavail) * uint64(stat.Bsize)
-	reserve := max(uint64(1<<30), uint64(stat.Blocks)*uint64(stat.Bsize)/10)
+	available := stat.Bavail * uint64(stat.Bsize)
+	reserve := max(uint64(1<<30), stat.Blocks*uint64(stat.Bsize)/10)
 	return available >= reserve
 }
 
@@ -491,6 +492,10 @@ func waitExecutionSocket(destination net.Conn, configure *sync.Once) error {
 	}
 	var pollErr error
 	err = raw.Write(func(fd uintptr) bool {
+		if fd > math.MaxInt32 {
+			pollErr = unix.EBADF
+			return true
+		}
 		fds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
 		for {
 			n, err := unix.Poll(fds[:], 0)
@@ -575,11 +580,20 @@ func (x *managedTransfer) settle(b *executionBlock, direction, subject string, r
 		m.failed = true
 		return e
 	}
-	r.Read += uint64(read)
-	r.Written += uint64(written)
-	r.Failed += uint64(read - written)
+	if read < 0 || written < 0 || written > read {
+		m.failed = true
+		return errExecutionSealed
+	}
+	readBytes, writtenBytes := uint64(read), uint64(written)
+	r.Read += readBytes
+	r.Written += writtenBytes
+	r.Failed += readBytes - writtenBytes
 	r.Observed = max(r.Observed, now.Unix())
-	raw, _ := json.Marshal(r)
+	raw, e := json.Marshal(r)
+	if e != nil {
+		m.failed = true
+		return e
+	}
 	if _, e = tx.Exec(`INSERT INTO execution_totals VALUES(?,?,?,?,?,?,1) ON CONFLICT(instance,period,resource,direction) DO UPDATE SET body=excluded.body,digest=excluded.digest,dirty=1`, m.instance, period, r.Resource, direction, raw, executionDigest(raw)); e != nil {
 		m.failed = true
 		return e
@@ -606,7 +620,7 @@ func (x *managedTransfer) settle(b *executionBlock, direction, subject string, r
 		if b != nil {
 			m.pending--
 		}
-		m.completed += uint64(written)
+		m.completed += writtenBytes
 		m.wake()
 	})
 }
@@ -670,11 +684,14 @@ func (m *managedExecution) appendMeter(tx *sql.Tx, r managedMeter) error {
 	if err := tx.QueryRow(`UPDATE execution_streams SET issued=issued+1 WHERE instance=? RETURNING issued`, r.Instance).Scan(&r.Sequence); err != nil {
 		return err
 	}
-	raw, _ := json.Marshal(r)
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`INSERT INTO execution_records VALUES(?,?,?,?,0)`, r.Instance, r.Sequence, raw, executionDigest(raw)); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE execution_meta SET unacked_bytes=unacked_bytes+? WHERE id=1`, len(raw)+128)
+	_, err = tx.Exec(`UPDATE execution_meta SET unacked_bytes=unacked_bytes+? WHERE id=1`, len(raw)+128)
 	return err
 }
 
@@ -723,7 +740,7 @@ func (m *managedExecution) meters(instance string, ack uint64) (string, []manage
 		var raw []byte
 		var p pending
 		if rows.Scan(&p.id, &raw) != nil || managedDecode(raw, &p.meter) != nil {
-			rows.Close()
+			rows.Close() //nolint:sqlclosecheck // Release the single SQLite connection before the caller handles the error.
 			return "", nil, errExecutionSealed
 		}
 		pendingRows = append(pendingRows, p)
@@ -771,6 +788,7 @@ func (m *managedExecution) seal() {
 	m.wake()
 	m.mu.Unlock()
 }
+
 func (m *managedExecution) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -785,9 +803,10 @@ func (m *managedExecution) Close() error {
 }
 
 func executionBudgetDigest(instance, period string, approved, spent, revision uint64, start, end int64) string {
-	raw, _ := json.Marshal([]any{instance, period, approved, spent, revision, start, end})
+	raw, _ := json.Marshal([]any{instance, period, approved, spent, revision, start, end}) //nolint:errchkjson // The on-disk digest uses a fixed JSON tuple of strings and integers.
 	return executionDigest(raw)
 }
+
 func (m *managedExecution) sealBudget(tx *sql.Tx, instance, period string) error {
 	var approved, spent, revision uint64
 	var start, end int64

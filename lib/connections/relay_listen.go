@@ -295,7 +295,7 @@ func (s *service) servePrivateRelayPool(ctx context.Context) error {
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if s.networkCtx != nil {
-		stop := context.AfterFunc(s.networkCtx, cancel)
+		stop := context.AfterFunc(s.networkCtx, cancel) //nolint:contextcheck // Either the network owner or the service parent may stop the listeners.
 		defer stop()
 	}
 	var workers sync.WaitGroup
@@ -334,7 +334,7 @@ func (s *service) servePrivateRelayPool(ctx context.Context) error {
 
 func (s *service) servePrivateRegistration(parent context.Context, request PrivateRelayRegistration) error {
 	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(request.Scope, cancel)
+	stop := context.AfterFunc(request.Scope, cancel) //nolint:contextcheck // The borrower may independently retire this registration.
 	defer stop()
 	defer cancel()
 	if request.Scope.Err() != nil {

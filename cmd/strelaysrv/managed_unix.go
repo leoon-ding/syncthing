@@ -207,17 +207,19 @@ func managedDecode(raw []byte, target any) error {
 	d.DisallowUnknownFields()
 	return d.Decode(target)
 }
+
 func managedPrivate(path string, dir bool) error {
-	st, e := os.Lstat(path)
+	st, e := os.Lstat(path) // #nosec G703 -- The launch manifest selects this host path; this call checks its type and permissions.
 	if e != nil {
 		return e
 	}
 	owner, ok := st.Sys().(*syscall.Stat_t)
-	if !ok || (owner.Uid != 0 && owner.Uid != uint32(os.Geteuid())) || st.Mode().Perm()&0077 != 0 || (dir && !st.IsDir()) || (!dir && !st.Mode().IsRegular()) {
+	if !ok || (owner.Uid != 0 && int64(owner.Uid) != int64(os.Geteuid())) || st.Mode().Perm()&0o077 != 0 || (dir && !st.IsDir()) || (!dir && !st.Mode().IsRegular()) {
 		return errors.New("unprotected managed state")
 	}
 	return nil
 }
+
 func managedAuthority(c managedConfig) error {
 	if e := managedPrivate(c.Authority, false); e != nil {
 		return e
@@ -236,6 +238,7 @@ func managedAuthority(c managedConfig) error {
 	}
 	return nil
 }
+
 func managedRole(c *x509.Certificate, role string) bool {
 	for _, u := range c.URIs {
 		if u.String() == role {
@@ -244,10 +247,11 @@ func managedRole(c *x509.Certificate, role string) bool {
 	}
 	return false
 }
+
 func startManagedRelay(p *privateRelay) (*managedRelay, error) {
 	path := os.Getenv("LIBSCM_RELAY_CONTROL")
 	if path == "" {
-		return nil, nil
+		return nil, nil //nolint:nilnil // Unmanaged mode has no control listener to close.
 	}
 	if p == nil {
 		return nil, errors.New("managed native relay requires private mode")
@@ -255,7 +259,7 @@ func startManagedRelay(p *privateRelay) (*managedRelay, error) {
 	if e := managedPrivate(path, false); e != nil {
 		return nil, e
 	}
-	raw, e := os.ReadFile(path)
+	raw, e := os.ReadFile(path) // #nosec G703 -- The operator supplies the checked private control file in the immutable launch environment.
 	if e != nil {
 		return nil, e
 	}
@@ -290,7 +294,7 @@ func startManagedRelay(p *privateRelay) (*managedRelay, error) {
 			}
 		}
 	}()
-	m.lock, e = os.OpenFile(filepath.Join(c.StateDir, "payload.lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+	m.lock, e = os.OpenFile(filepath.Join(c.StateDir, "payload.lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if e != nil {
 		return nil, e
 	}
@@ -386,7 +390,8 @@ func startManagedRelay(p *privateRelay) (*managedRelay, error) {
 	if e != nil || net.ParseIP(host) == nil {
 		return nil, errors.New("management listener requires explicit IP")
 	}
-	listener, e := net.Listen("tcp", c.Listen)
+	var listen net.ListenConfig
+	listener, e := listen.Listen(context.Background(), "tcp", c.Listen)
 	if e != nil {
 		return nil, e
 	}
@@ -432,7 +437,10 @@ func (m *managedRelay) validateSaved(saved []byte) error {
 	if q.Binding.Digest != hex.EncodeToString(h[:]) {
 		return errors.New("saved policy digest mismatch")
 	}
-	canonical, _ := json.Marshal(q)
+	canonical, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
 	h = sha256.Sum256(canonical)
 	var digest []byte
 	var revision uint64
@@ -441,6 +449,7 @@ func (m *managedRelay) validateSaved(saved []byte) error {
 	}
 	return nil
 }
+
 func (m *managedRelay) applyKeys(keys map[string][]byte) {
 	m.owner.mu.Lock()
 	defer m.owner.mu.Unlock()
@@ -449,6 +458,7 @@ func (m *managedRelay) applyKeys(keys map[string][]byte) {
 		m.owner.keys[id] = append(ed25519.PublicKey(nil), key...)
 	}
 }
+
 func (m *managedRelay) report(q managedRequest) (managedReport, error) {
 	m.sequence++
 	r := managedReport{Schema: 1, Node: m.config.Node, Challenge: q.Challenge, Sequence: m.sequence, Instance: m.owner.boot, Boot: m.owner.boot, Deployment: m.config.Deployment, Generation: m.config.Generation, Revision: m.revision, Sealed: true, Keys: []string{}, Binding: m.current.Binding}
@@ -456,6 +466,10 @@ func (m *managedRelay) report(q managedRequest) (managedReport, error) {
 		r.Digest = m.current.Binding.Digest
 	}
 	m.owner.mu.Lock()
+	if m.owner.active < 0 {
+		m.owner.mu.Unlock()
+		return r, errExecutionSealed
+	}
 	r.Resources = uint64(m.owner.active)
 	r.Registrations = uint64(len(m.owner.registrations))
 	for _, key := range m.owner.keys {
@@ -471,7 +485,10 @@ func (m *managedRelay) report(q managedRequest) (managedReport, error) {
 	var err error
 	if q.Admission != nil {
 		r.Installed = q.Admission.ID
-		raw, _ := json.Marshal(q.Admission)
+		raw, err := json.Marshal(q.Admission)
+		if err != nil {
+			return r, err
+		}
 		r.AdmissionDigest = executionDigest(raw)
 	}
 	r.Admissions, err = m.execution.resources(q.After, r.Installed)
@@ -481,6 +498,7 @@ func (m *managedRelay) report(q managedRequest) (managedReport, error) {
 	r.MeterInstance, r.Meters, err = m.execution.meters(q.MeterInstance, q.MeterAck)
 	return r, err
 }
+
 func (m *managedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	host, _, e := net.SplitHostPort(r.RemoteAddr)
@@ -488,21 +506,21 @@ func (m *managedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, ip := range m.config.Addresses {
 		approved = approved || host == ip
 	}
-	if e != nil || !approved || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.Method != "POST" {
-		http.Error(w, "unavailable", 403)
+	if e != nil || !approved || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.Method != http.MethodPost {
+		http.Error(w, "unavailable", http.StatusForbidden)
 		return
 	}
 	raw, e := io.ReadAll(io.LimitReader(r.Body, 65537))
 	var q managedRequest
 	if e != nil || managedDecode(raw, &q) != nil || q.Node != m.config.Node || !managedName.MatchString(q.Challenge) {
-		http.Error(w, "invalid control request", 400)
+		http.Error(w, "invalid control request", http.StatusBadRequest)
 		return
 	}
 	conn, _ := r.Context().Value(managedConnection{}).(net.Conn)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || m.uncertain {
-		http.Error(w, "state unavailable", 503)
+		http.Error(w, "state unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	switch r.URL.Path {
@@ -511,35 +529,36 @@ func (m *managedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.challenge = q.Challenge
 	case "/control/v1/apply", "/control/v1/activate", "/control/v1/admit":
 		if conn == nil || conn != m.session || q.Challenge != m.challenge || q.Instance != m.owner.boot || managedAuthority(m.config) != nil {
-			http.Error(w, "stale management session", 409)
+			http.Error(w, "stale management session", http.StatusConflict)
 			return
 		}
-		if r.URL.Path == "/control/v1/apply" {
+		switch r.URL.Path {
+		case "/control/v1/apply":
 			if e = m.apply(r.Context(), q); e != nil {
-				http.Error(w, "control apply rejected", 409)
+				http.Error(w, "control apply rejected", http.StatusConflict)
 				return
 			}
-		} else if r.URL.Path == "/control/v1/admit" {
+		case "/control/v1/admit":
 			if q.Admission == nil || q.Expected != m.revision || q.Revision != m.revision {
-				http.Error(w, "admission conflict", 409)
+				http.Error(w, "admission conflict", http.StatusConflict)
 				return
 			}
-			if _, e = m.execution.install(r.Context(), *q.Admission); e != nil {
-				http.Error(w, "admission unavailable", 409)
+			if e = m.execution.install(r.Context(), *q.Admission); e != nil {
+				http.Error(w, "admission unavailable", http.StatusConflict)
 				return
 			}
-		} else {
+		default:
 			if m.current.Binding == nil || q.Binding == nil || *m.current.Binding != *q.Binding || q.Operation != m.current.Operation || q.Nonce != m.current.Nonce || q.Expected != m.revision || q.Revision != m.revision {
-				http.Error(w, "activation conflict", 409)
+				http.Error(w, "activation conflict", http.StatusConflict)
 				return
 			}
 			var p managedPolicy
 			if json.Unmarshal(m.current.Policy, &p) != nil {
-				http.Error(w, "policy unavailable", 503)
+				http.Error(w, "policy unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			if e = m.execution.configure(p, *m.current.Binding, p.Mode == "enabled" || p.Mode == "draining"); e != nil && p.Start != 0 {
-				http.Error(w, "execution unavailable", 409)
+				http.Error(w, "execution unavailable", http.StatusConflict)
 				return
 			}
 			m.active = e == nil && p.Mode == "enabled"
@@ -550,12 +569,18 @@ func (m *managedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	report, e := m.report(q)
 	if e != nil {
-		http.Error(w, "execution requires recovery", 503)
+		http.Error(w, "execution requires recovery", http.StatusServiceUnavailable)
+		return
+	}
+	body, err := json.Marshal(report)
+	if err != nil {
+		http.Error(w, "invalid control report", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(report)
+	_, _ = w.Write(append(body, '\n'))
 }
+
 func (m *managedRelay) apply(ctx context.Context, q managedRequest) error {
 	if q.Revision == 0 || q.Revision > 1<<63-1 || q.Expected != m.revision {
 		return errors.New("expected revision conflict")
@@ -581,7 +606,10 @@ func (m *managedRelay) apply(ctx context.Context, q managedRequest) error {
 	}
 	q.Challenge = ""
 	q.Expected = 0
-	canonical, _ := json.Marshal(q)
+	canonical, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
 	digest := sha256.Sum256(canonical)
 	tx, e := m.db.BeginTx(ctx, nil)
 	if e != nil {
@@ -628,6 +656,7 @@ func (m *managedRelay) apply(ctx context.Context, q managedRequest) error {
 	m.applyKeys(q.Keys)
 	return nil
 }
+
 func (m *managedRelay) Close() error {
 	m.closeMu.Lock()
 	defer m.closeMu.Unlock()

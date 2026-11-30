@@ -136,7 +136,7 @@ var tlsVersionNames = map[uint16]string{
 // and invitation drain. Callbacks must not synchronously join this service.
 type PrivateRelayRegistration struct {
 	Key    string
-	Scope  context.Context
+	Scope  context.Context //nolint:containedctx // Each independently borrowed registration has its own cancellation lifetime.
 	URI    *url.URL
 	Permit func(context.Context) (relayprotocol.PermitToken, error)
 	Ready  func()

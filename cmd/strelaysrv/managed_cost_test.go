@@ -15,8 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	native "github.com/syncthing/syncthing/lib/protocol"
-	"github.com/syncthing/syncthing/lib/relay/protocol"
 	"io"
 	"net"
 	"os"
@@ -27,6 +25,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	native "github.com/syncthing/syncthing/lib/protocol"
+	"github.com/syncthing/syncthing/lib/relay/protocol"
 )
 
 func TestManagedExecutionCommitDeadlineRetainsOwner(t *testing.T) {
@@ -298,6 +299,7 @@ func TestManagedExecutionCancelOnlyConfirmedUnissuedReservation(t *testing.T) {
 		})
 	}
 }
+
 func executionTestAdmission(m *managedExecution, id int) managedAdmission {
 	return managedAdmission{Schema: 1, ID: fmt.Sprintf("admission-%d", id), Command: uint64(id), Node: m.node, Instance: m.instance, Assignment: fmt.Sprintf("allocation-%d", id), Kind: "native", Purpose: "connect", Subject: strings.Repeat("a", 64), Target: strings.Repeat("b", 64), Credential: fmt.Sprintf("credential-%d", id), TokenDigest: executionDigest([]byte(fmt.Sprint(id))), Slots: 1, ExpiresAt: time.Now().Add(20 * time.Second).Unix(), Native: native.NewDeviceID([]byte("source")).String(), NativeTarget: native.NewDeviceID([]byte("target")).String()}
 }
@@ -305,7 +307,7 @@ func executionTestAdmission(m *managedExecution, id int) managedAdmission {
 func executionTestTransfer(t *testing.T, m *managedExecution, id int) *managedTransfer {
 	t.Helper()
 	a := executionTestAdmission(m, id)
-	if _, err := m.install(context.Background(), a); err != nil {
+	if err := m.install(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
 	x, err := m.Start(protocol.Permit{ID: a.Credential, Purpose: a.Purpose, Subject: a.Native, Target: a.NativeTarget, ExpiresAt: a.ExpiresAt}, protocol.PermitToken(fmt.Sprint(id)))
@@ -326,7 +328,7 @@ func TestManagedExecutionDrainAllowsExistingControlRenewalOnly(t *testing.T) {
 	permit := func(a managedAdmission) protocol.Permit {
 		return protocol.Permit{ID: a.Credential, Purpose: a.Purpose, Subject: a.Native, ExpiresAt: a.ExpiresAt}
 	}
-	if _, err := m.install(context.Background(), a); err != nil {
+	if err := m.install(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Join(permit(a), "first", false); err != nil {
@@ -341,7 +343,7 @@ func TestManagedExecutionDrainAllowsExistingControlRenewalOnly(t *testing.T) {
 	b.Credential = "renew-credential"
 	b.TokenDigest = executionDigest([]byte("renew"))
 	b.RenewOnly = true
-	if _, err := m.install(context.Background(), b); err != nil {
+	if err := m.install(context.Background(), b); err != nil {
 		t.Fatal("existing registration renewal", err)
 	}
 	if err := m.Join(permit(b), "renew", false); err == nil {
@@ -354,7 +356,7 @@ func TestManagedExecutionDrainAllowsExistingControlRenewalOnly(t *testing.T) {
 	c.ID = "join-other"
 	c.Assignment = c.ID
 	c.Native = native.NewDeviceID([]byte("other")).String()
-	if _, err := m.install(context.Background(), c); err == nil {
+	if err := m.install(context.Background(), c); err == nil {
 		t.Fatal("renew-only admission for an unregistered identity")
 	}
 	id, _ := native.DeviceIDFromString(a.Native)
@@ -362,7 +364,7 @@ func TestManagedExecutionDrainAllowsExistingControlRenewalOnly(t *testing.T) {
 	c = b
 	c.ID = "join-after-close"
 	c.Assignment = c.ID
-	if _, err := m.install(context.Background(), c); err == nil {
+	if err := m.install(context.Background(), c); err == nil {
 		t.Fatal("closed registration renewed during drain")
 	}
 }
@@ -371,7 +373,7 @@ func TestManagedExecutionPolicyCapacity(t *testing.T) {
 	m := executionTestOwner(t)
 	first := executionTestTransfer(t, m, 1)
 	second := executionTestAdmission(m, 2)
-	if _, err := m.install(context.Background(), second); err != nil {
+	if err := m.install(context.Background(), second); err != nil {
 		t.Fatal(err)
 	}
 	p := managedPolicy{Period: m.period, Start: m.start, End: m.end, Bandwidth: m.bandwidth, Capacity: 1, Mode: "enabled"}
@@ -380,10 +382,10 @@ func TestManagedExecutionPolicyCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	third := executionTestAdmission(m, 3)
-	if _, err := m.install(context.Background(), third); !errors.Is(err, errExecutionSealed) {
+	if err := m.install(context.Background(), third); !errors.Is(err, errExecutionSealed) {
 		t.Fatal("installed above reduced capacity", err)
 	}
-	if _, err := m.install(context.Background(), second); err != nil {
+	if err := m.install(context.Background(), second); err != nil {
 		t.Fatal("lost previously installed reservation", err)
 	}
 	permit := protocol.Permit{ID: second.Credential, Purpose: second.Purpose, Subject: second.Native, Target: second.NativeTarget, ExpiresAt: second.ExpiresAt}
@@ -393,7 +395,7 @@ func TestManagedExecutionPolicyCapacity(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.install(context.Background(), third); !errors.Is(err, errExecutionSealed) {
+	if err := m.install(context.Background(), third); !errors.Is(err, errExecutionSealed) {
 		t.Fatal("ignored remaining reservation", err)
 	}
 	x, err := m.Start(permit, "2")
@@ -403,7 +405,7 @@ func TestManagedExecutionPolicyCapacity(t *testing.T) {
 	if err := x.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.install(context.Background(), third); err != nil {
+	if err := m.install(context.Background(), third); err != nil {
 		t.Fatal("retired reservations still occupied capacity", err)
 	}
 	for _, limit := range []int{0, 257} {

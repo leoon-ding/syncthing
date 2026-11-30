@@ -150,6 +150,7 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 		result, issuerDone, cancelIssuer = results, done, cancel
 		go func() {
 			defer close(done)
+			defer cancel()
 			token, err := c.permit(call)
 			results <- permitResult{token, err}
 		}()
