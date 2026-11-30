@@ -1453,9 +1453,10 @@ func IsAllowedNetwork(host string, allowed []string) bool {
 func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (result internalConn, resultErr error) {
 	started := time.Now()
 	parent := ctx
+	var admissionRevoked bool
 	stage := "admission"
 	defer func() {
-		if resultErr != nil && parent.Err() == nil && stage != "admission" && !errors.Is(resultErr, errPrivateRelayPermit) && target.uri != nil && target.uri.Scheme == "private-relay" && s.options.PrivateFailure != nil {
+		if resultErr != nil && parent.Err() == nil && !admissionRevoked && stage != "admission" && !errors.Is(resultErr, errPrivateRelayPermit) && target.uri != nil && target.uri.Scheme == "private-relay" && s.options.PrivateFailure != nil {
 			address := *target.uri
 			address.Scheme = "relay"
 			s.options.PrivateFailure(target.deviceID, address.String())
@@ -1487,9 +1488,14 @@ func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (res
 			local = s.lanChecker.isLANHost(uri.Hostname())
 		}
 		scope, release, err := s.options.BeforeDial(ctx, target.deviceID, target.addr, local)
-		if release != nil {
-			defer release()
-		}
+		defer func() {
+			// The owner may cancel the scope on release. Sample it first,
+			// independently of the transport's shorter deadline.
+			admissionRevoked = scope != nil && scope.Err() != nil
+			if release != nil {
+				release()
+			}
+		}()
 		if err != nil {
 			return internalConn{}, err
 		}

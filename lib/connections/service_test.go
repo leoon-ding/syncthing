@@ -9,6 +9,7 @@ package connections
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"github.com/syncthing/syncthing/lib/config"
@@ -29,10 +30,14 @@ import (
 type admissionTestDialer struct {
 	genericDialer
 	calls int
+	dial  func(context.Context) (internalConn, error)
 }
 
-func (d *admissionTestDialer) Dial(context.Context, protocol.DeviceID, *url.URL) (internalConn, error) {
+func (d *admissionTestDialer) Dial(ctx context.Context, _ protocol.DeviceID, _ *url.URL) (internalConn, error) {
 	d.calls++
+	if d.dial != nil {
+		return d.dial(ctx)
+	}
 	return internalConn{}, errors.New("injected dial failure")
 }
 
@@ -1038,6 +1043,63 @@ func TestPrivateDialFailureDoesNotQuarantineCancelledOrDirectPaths(t *testing.T)
 		if err == nil || calls != tc.want {
 			t.Fatal(tc, calls, err)
 		}
+	}
+}
+
+type admissionIdentityConn struct {
+	net.Conn
+	certificate *x509.Certificate
+	revoke      context.CancelFunc
+}
+
+func (c admissionIdentityConn) ConnectionState() tls.ConnectionState {
+	c.revoke()
+	return tls.ConnectionState{PeerCertificates: []*x509.Certificate{c.certificate}}
+}
+
+func TestPrivateDialAdmissionRevocationAndTransportTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wantErr      error
+		wantFailures int
+	}{
+		{"revoked during dial", context.Canceled, 0},
+		{"revoked during identity", context.Canceled, 0},
+		{"transport timeout", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := context.Background()
+				scope, revoke := context.WithCancel(parent)
+				defer revoke()
+				releases, failures := 0, 0
+				s := &service{options: Options{
+					BeforeDial: func(context.Context, protocol.DeviceID, string, bool) (context.Context, func(), error) {
+						return scope, func() { releases++; revoke() }, nil
+					},
+					PrivateFailure: func(protocol.DeviceID, string) { failures++ },
+				}}
+				cert := &x509.Certificate{Raw: []byte("test peer")}
+				d := &admissionTestDialer{dial: func(ctx context.Context) (internalConn, error) {
+					switch tc.name {
+					case "revoked during identity":
+						left, right := net.Pipe()
+						t.Cleanup(func() { left.Close(); right.Close() })
+						return internalConn{tlsConn: admissionIdentityConn{left, cert, revoke}}, nil
+					case "revoked during dial":
+						revoke()
+					}
+					<-ctx.Done()
+					return internalConn{}, ctx.Err()
+				}}
+				u, _ := url.Parse("private-relay://127.0.0.1:22067")
+				target := dialTarget{uri: u, addr: u.String(), deviceID: protocol.NewDeviceID(cert.Raw), dialer: d}
+				_, err := s.dialWithAdmission(parent, target)
+				if !errors.Is(err, tc.wantErr) || failures != tc.wantFailures || releases != 1 {
+					t.Fatalf("err=%v failures=%d releases=%d, want %v/%d/1", err, failures, releases, tc.wantErr, tc.wantFailures)
+				}
+			})
+		})
 	}
 }
 

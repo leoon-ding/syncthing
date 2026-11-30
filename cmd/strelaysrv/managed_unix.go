@@ -641,7 +641,14 @@ func (m *managedRelay) apply(ctx context.Context, q managedRequest) error {
 	}
 	if e = tx.Commit(); e != nil {
 		m.uncertain = true
-		return e
+		m.active = false
+		// A failed SQLite COMMIT can leave the control connection holding
+		// the writer lock. Release it so in-flight output can still settle
+		// through the execution owner's separate connection.
+		closeErr := m.db.Close()
+		m.execution.seal()
+		m.owner.abortManagedSessions()
+		return errors.Join(e, closeErr)
 	}
 	m.current = q
 	m.revision = q.Revision
