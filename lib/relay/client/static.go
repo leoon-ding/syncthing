@@ -206,11 +206,22 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 			result, issuerDone, cancelIssuer = nil, nil, nil
 			if issued.err != nil {
 				var temporary interface{ Temporary() bool }
-				if errors.As(issued.err, &temporary) && temporary.Temporary() && ctx.Err() == nil && time.Now().Before(expires) {
-					// Keep serving heartbeats and invitations while the issuer is
-					// unavailable. Only the already accepted lease remains valid.
-					retry.Reset(min(2*time.Second, time.Until(expires)))
-					retryC = retry.C
+				if errors.As(issued.err, &temporary) && temporary.Temporary() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					remaining := time.Until(expires)
+					if remaining <= 0 {
+						return context.DeadlineExceeded
+					}
+					// Schedule a retry only while the accepted lease will still
+					// be valid. The expiry timer owns the final interval.
+					const retryDelay = 2 * time.Second
+					retryC = nil
+					if remaining > retryDelay {
+						retry.Reset(retryDelay)
+						retryC = retry.C
+					}
 					continue
 				}
 				return issued.err

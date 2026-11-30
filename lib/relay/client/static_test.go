@@ -40,7 +40,7 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 		return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}
 	}
 	serverCert, clientCert := cert(), cert()
-	for _, mode := range []string{"cancel-drain", "silent-relay", "issuer-clock-ahead", "issuer-clock-ahead-renewal", "wrong-pin", "renewal-failure", "renewal-temporary-expiry", "renewal-rejected", "automatic-renewal", "cancel-renewal", "renewal-deadline"} {
+	for _, mode := range []string{"cancel-drain", "silent-relay", "issuer-clock-ahead", "issuer-clock-ahead-renewal", "wrong-pin", "renewal-failure", "renewal-temporary-expiry", "renewal-result-at-expiry", "renewal-rejected", "automatic-renewal", "cancel-renewal", "renewal-deadline"} {
 		badPin := mode == "wrong-pin"
 		t.Run(mode, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -147,6 +147,17 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 			calls := 0
 			cl, err := NewPrivateClient(uri, []tls.Certificate{clientCert}, time.Second, func(permitCtx context.Context) (protocol.PermitToken, error) {
 				calls++
+				if mode == "renewal-result-at-expiry" && calls > 1 {
+					deadline, ok := permitCtx.Deadline()
+					if !ok {
+						return "", errors.New("renewal has no deadline")
+					}
+					return "", transientPermitTestError{classify: func() {
+						// Hold the selected issuer result until the old lease expires.
+						close(issuerEntered)
+						<-time.After(time.Until(deadline))
+					}}
+				}
 				if mode == "renewal-temporary-expiry" && calls > 1 {
 					return "", transientPermitTestError{}
 				}
@@ -159,7 +170,7 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 					return "", permitCtx.Err()
 				}
 				ttl := 60 * time.Second
-				if mode == "renewal-deadline" || mode == "renewal-temporary-expiry" {
+				if mode == "renewal-deadline" || mode == "renewal-temporary-expiry" || mode == "renewal-result-at-expiry" {
 					ttl = 2 * time.Second
 				}
 				if mode == "automatic-renewal" {
@@ -244,8 +255,18 @@ func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 				if mode == "silent-relay" && err.Error() != "timed out" {
 					t.Fatalf("silent relay was not detected: %v", err)
 				}
-				if (mode == "renewal-deadline" || mode == "renewal-temporary-expiry") && !errors.Is(err, context.DeadlineExceeded) {
+				if (mode == "renewal-deadline" || mode == "renewal-temporary-expiry" || mode == "renewal-result-at-expiry") && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("issuer was not bounded by permit expiry: %v", err)
+				}
+				if (mode == "renewal-temporary-expiry" || mode == "renewal-result-at-expiry") && calls != 2 {
+					t.Fatalf("issuer called %d times for a lease shorter than the retry interval", calls)
+				}
+				if mode == "renewal-result-at-expiry" {
+					select {
+					case <-issuerEntered:
+					default:
+						t.Fatal("issuer result did not overlap lease expiry")
+					}
 				}
 				if mode == "cancel-renewal" && !errors.Is(err, context.Canceled) {
 					t.Fatalf("issuer cancellation: %v", err)
@@ -396,10 +417,15 @@ func TestPrivateRenewalConservativeClockWindow(t *testing.T) {
 	}
 }
 
-type transientPermitTestError struct{}
+type transientPermitTestError struct{ classify func() }
 
-func (transientPermitTestError) Error() string   { return "temporary permit issuer loss" }
-func (transientPermitTestError) Temporary() bool { return true }
+func (transientPermitTestError) Error() string { return "temporary permit issuer loss" }
+func (e transientPermitTestError) Temporary() bool {
+	if e.classify != nil {
+		e.classify()
+	}
+	return true
+}
 
 func TestPrivateRenewalRetriesWithoutBlockingHeartbeat(t *testing.T) {
 	certificate := func() tls.Certificate {
