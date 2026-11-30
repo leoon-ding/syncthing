@@ -8,6 +8,8 @@ package connections
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"github.com/syncthing/syncthing/lib/config"
@@ -16,6 +18,7 @@ import (
 	relayprotocol "github.com/syncthing/syncthing/lib/relay/protocol"
 	"github.com/syncthing/syncthing/lib/semaphore"
 	"github.com/syncthing/syncthing/lib/stats"
+	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -27,10 +30,14 @@ import (
 type admissionTestDialer struct {
 	genericDialer
 	calls int
+	dial  func(context.Context) (internalConn, error)
 }
 
-func (d *admissionTestDialer) Dial(context.Context, protocol.DeviceID, *url.URL) (internalConn, error) {
+func (d *admissionTestDialer) Dial(ctx context.Context, _ protocol.DeviceID, _ *url.URL) (internalConn, error) {
 	d.calls++
+	if d.dial != nil {
+		return d.dial(ctx)
+	}
 	return internalConn{}, errors.New("injected dial failure")
 }
 
@@ -657,7 +664,11 @@ func TestPrivateLookupArrivingAfterResumeDoesNotWaitForMinuteLoop(t *testing.T) 
 	}
 }
 
-func TestDialTimeIsNotAddedToReconnectDelay(t *testing.T) {
+func TestDialTimeIsNotAddedToReconnectDelay(t *testing.T) { testDialTimeIsNotAdded(t, false) }
+func TestManagedPoolRetryDelayDoesNotExceedFifteenSeconds(t *testing.T) {
+	testDialTimeIsNotAdded(t, true)
+}
+func testDialTimeIsNotAdded(t *testing.T, pool bool) {
 	for _, latency := range []time.Duration{10 * time.Second, 35 * time.Second} {
 		t.Run(latency.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -669,6 +680,11 @@ func TestDialTimeIsNotAddedToReconnectDelay(t *testing.T) {
 				s := &service{cfg: wrapped, myID: protocol.LocalDeviceID, model: dialLoopModel{}, dialNow: make(chan struct{}, 1), dialNowDevices: make(map[protocol.DeviceID]struct{}), connectionStatusHandler: newConnectionStatusHandler(), lanChecker: &lanChecker{cfg: wrapped}}
 				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) {
 					return []string{"private-relay://127.0.0.1:22067"}, nil
+				}
+				if pool {
+					s.options.PrivateRelays = func(context.Context) (PrivateRelayRegistration, error) {
+						return PrivateRelayRegistration{}, context.Canceled
+					}
 				}
 				var mu sync.Mutex
 				var attempts []time.Time
@@ -701,6 +717,9 @@ func TestDialTimeIsNotAddedToReconnectDelay(t *testing.T) {
 				s.checkAndSignalConnectLoopOnUpdatedDevices(from, wrapped.RawCopy())
 				synctest.Wait()
 				expected := 30 * time.Second
+				if pool {
+					expected = 15 * time.Second
+				}
 				if latency >= expected {
 					expected = latency + minConnectionLoopSleep
 				}
@@ -994,4 +1013,155 @@ func TestSequentialPeerHintUpdatesDoNotReopenIdleBatch(t *testing.T) {
 			t.Fatal("B stranded behind restarted A", bNew.Load(), aCanceled.Load())
 		}
 	})
+}
+
+func TestPrivateDialFailureDoesNotQuarantineCancelledOrDirectPaths(t *testing.T) {
+	for _, tc := range []struct {
+		scheme              string
+		cancelled, admitted bool
+		want                int
+	}{{"private-relay", false, true, 1}, {"private-relay", true, true, 0}, {"private-relay", false, false, 0}, {"tcp", false, true, 0}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if tc.cancelled {
+			cancel()
+		}
+		calls := 0
+		s := &service{options: Options{PrivateFailure: func(id protocol.DeviceID, address string) {
+			calls++
+			if address != "relay://127.0.0.1:22067" {
+				t.Fatal(address)
+			}
+		}}}
+		if !tc.admitted {
+			s.options.BeforeDial = func(context.Context, protocol.DeviceID, string, bool) (context.Context, func(), error) {
+				return nil, nil, context.Canceled
+			}
+		}
+		u, _ := url.Parse(tc.scheme + "://127.0.0.1:22067")
+		_, err := s.dialWithAdmission(ctx, dialTarget{deviceID: protocol.LocalDeviceID, uri: u, addr: u.String(), dialer: &admissionTestDialer{}})
+		cancel()
+		if err == nil || calls != tc.want {
+			t.Fatal(tc, calls, err)
+		}
+	}
+}
+
+type admissionIdentityConn struct {
+	net.Conn
+	certificate *x509.Certificate
+	revoke      context.CancelFunc
+}
+
+func (c admissionIdentityConn) ConnectionState() tls.ConnectionState {
+	c.revoke()
+	return tls.ConnectionState{PeerCertificates: []*x509.Certificate{c.certificate}}
+}
+
+func TestPrivateDialAdmissionRevocationAndTransportTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wantErr      error
+		wantFailures int
+	}{
+		{"revoked during dial", context.Canceled, 0},
+		{"revoked during identity", context.Canceled, 0},
+		{"transport timeout", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := context.Background()
+				scope, revoke := context.WithCancel(parent)
+				defer revoke()
+				releases, failures := 0, 0
+				s := &service{options: Options{
+					BeforeDial: func(context.Context, protocol.DeviceID, string, bool) (context.Context, func(), error) {
+						return scope, func() { releases++; revoke() }, nil
+					},
+					PrivateFailure: func(protocol.DeviceID, string) { failures++ },
+				}}
+				cert := &x509.Certificate{Raw: []byte("test peer")}
+				d := &admissionTestDialer{dial: func(ctx context.Context) (internalConn, error) {
+					switch tc.name {
+					case "revoked during identity":
+						left, right := net.Pipe()
+						t.Cleanup(func() { left.Close(); right.Close() })
+						return internalConn{tlsConn: admissionIdentityConn{left, cert, revoke}}, nil
+					case "revoked during dial":
+						revoke()
+					}
+					<-ctx.Done()
+					return internalConn{}, ctx.Err()
+				}}
+				u, _ := url.Parse("private-relay://127.0.0.1:22067")
+				target := dialTarget{uri: u, addr: u.String(), deviceID: protocol.NewDeviceID(cert.Raw), dialer: d}
+				_, err := s.dialWithAdmission(parent, target)
+				if !errors.Is(err, tc.wantErr) || failures != tc.wantFailures || releases != 1 {
+					t.Fatalf("err=%v failures=%d releases=%d, want %v/%d/1", err, failures, releases, tc.wantErr, tc.wantFailures)
+				}
+			})
+		})
+	}
+}
+
+func TestPrivatePermitFailurePreservesPendingTransport(t *testing.T) {
+	denied := errors.New("permit already in use")
+	d := &relayDialer{privateConnect: func(context.Context, protocol.DeviceID, *url.URL) (relayprotocol.PermitToken, error) {
+		return "", denied
+	}}
+	u, _ := url.Parse("private-relay://127.0.0.1:22067")
+	var failures int
+	s := &service{options: Options{PrivateFailure: func(protocol.DeviceID, string) { failures++ }}}
+	_, err := s.dialWithAdmission(context.Background(), dialTarget{deviceID: protocol.LocalDeviceID, addr: u.String(), uri: u, dialer: d})
+	if !errors.Is(err, denied) || failures != 0 {
+		t.Fatalf("permit refusal reported as a transport failure: failures=%d error=%v", failures, err)
+	}
+}
+
+type admissionPipe struct{ net.Conn }
+
+func (admissionPipe) ConnectionState() tls.ConnectionState { return tls.ConnectionState{} }
+
+type admissionCloseOwner struct {
+	protocol.Connection
+	writeDone <-chan struct{}
+	closed    chan struct{}
+}
+
+func (o *admissionCloseOwner) Close(error) { <-o.writeDone; close(o.closed) }
+
+func TestCanceledManagedAdmissionInterruptsBlockedTransport(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		t.Run(fmt.Sprint(managed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				left, right := net.Pipe()
+				defer left.Close()
+				defer right.Close()
+				writeDone := make(chan struct{})
+				go func() { defer close(writeDone); _, _ = left.Write([]byte("blocked BEP output")) }()
+				synctest.Wait()
+				ctx, cancel := context.WithCancel(context.Background())
+				conn := internalConn{tlsConn: admissionPipe{left}}
+				if managed {
+					conn.privateRelay = "relay://fixture"
+				}
+				owner := &admissionCloseOwner{writeDone: writeDone, closed: make(chan struct{})}
+				stop := closeOnAdmissionCancellation(ctx, conn, owner)
+				defer stop()
+				cancel()
+				synctest.Wait()
+				completed := false
+				select {
+				case <-owner.closed:
+					completed = true
+				default:
+				}
+				if completed != managed {
+					t.Errorf("managed=%v: owner completion=%v; stale blocked connection still occupies recovery admission", managed, completed)
+				}
+				left.Close()
+				synctest.Wait()
+				<-owner.closed
+			})
+		})
+	}
 }

@@ -54,6 +54,9 @@ jobs:
         run: go run build.go test
         env:
           CGO_ENABLED: "1"
+      - name: Verify managed relay volume and crash recovery
+        if: runner.os != 'Windows'
+        run: go test -race ./cmd/strelaysrv -run '^TestManagedExecution(64MiBFaults|ProcessCrashTail)$' -count=1 -timeout=22m
       - name: Vet
         if: runner.os == 'Linux'
         run: go vet ./...

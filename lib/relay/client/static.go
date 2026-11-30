@@ -25,7 +25,8 @@ import (
 )
 
 type staticClient struct {
-	joined atomic.Bool
+	joined      atomic.Bool
+	joinedReady func()
 	commonClient
 
 	uri *url.URL
@@ -86,6 +87,9 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 	}
 
 	c.joined.Store(true)
+	if c.joinedReady != nil {
+		c.joinedReady()
+	}
 	defer c.joined.Store(false)
 	if err := c.conn.SetDeadline(time.Time{}); err != nil {
 		l.Debugln("Relay set deadline:", err)
@@ -113,6 +117,43 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 		renewal = time.NewTimer(delay)
 		defer renewal.Stop()
 		renew = renewal.C
+	}
+	type permitResult struct {
+		token protocol.PermitToken
+		err   error
+	}
+	var result <-chan permitResult
+	var issuerDone <-chan struct{}
+	var cancelIssuer context.CancelFunc
+	var expiry, retry *time.Timer
+	var expiryC, retryC <-chan time.Time
+	if c.permit != nil {
+		expiry = time.NewTimer(time.Until(expires))
+		expiryC = expiry.C
+		defer expiry.Stop()
+		retry = time.NewTimer(time.Hour)
+		retry.Stop()
+		defer retry.Stop()
+	}
+	defer func() {
+		if cancelIssuer != nil {
+			cancelIssuer()
+			<-issuerDone
+		}
+	}()
+	startRenewal := func() {
+		if c.permit == nil || result != nil {
+			return
+		}
+		call, cancel := context.WithDeadline(ctx, expires)
+		results, done := make(chan permitResult, 1), make(chan struct{})
+		result, issuerDone, cancelIssuer = results, done, cancel
+		go func() {
+			defer close(done)
+			defer cancel()
+			token, err := c.permit(call)
+			results <- permitResult{token, err}
+		}()
 	}
 
 	for {
@@ -155,27 +196,51 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 			}
 
 		case <-renew:
-			// Do not let a stalled issuer outlive the current registration.
-			renewCtx, cancel := context.WithDeadline(ctx, expires)
-			token, err := c.permit(renewCtx)
-			cancel()
-			if err != nil {
-				return err
+			startRenewal()
+		case <-retryC:
+			retryC = nil
+			startRenewal()
+		case issued := <-result:
+			cancelIssuer()
+			<-issuerDone
+			result, issuerDone, cancelIssuer = nil, nil, nil
+			if issued.err != nil {
+				var temporary interface{ Temporary() bool }
+				if errors.As(issued.err, &temporary) && temporary.Temporary() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					remaining := time.Until(expires)
+					if remaining <= 0 {
+						return context.DeadlineExceeded
+					}
+					// Schedule a retry only while the accepted lease will still
+					// be valid. The expiry timer owns the final interval.
+					const retryDelay = 2 * time.Second
+					retryC = nil
+					if remaining > retryDelay {
+						retry.Reset(retryDelay)
+						retryC = retry.C
+					}
+					continue
+				}
+				return issued.err
 			}
-			nextExpiry, err := privatePermitExpiry(token, time.Now())
+			nextExpiry, err := privatePermitExpiry(issued.token, time.Now())
 			if err != nil {
 				return err
 			}
 			if err := c.conn.SetWriteDeadline(time.Now().Add(c.connectTimeout)); err != nil {
 				return err
 			}
-			if err := protocol.WriteMessage(c.conn, protocol.PrivateJoinRequest{Permit: token}); err != nil {
+			if err := protocol.WriteMessage(c.conn, protocol.PrivateJoinRequest{Permit: issued.token}); err != nil {
 				return err
 			}
 			if err := c.conn.SetWriteDeadline(time.Time{}); err != nil {
 				return err
 			}
 			expires = nextExpiry
+			expiry.Reset(time.Until(expires))
 			if renewal != nil {
 				delay, err := permitRenewalDelay(expires, time.Now())
 				if err != nil {
@@ -183,6 +248,8 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 				}
 				renewal.Reset(delay)
 			}
+		case <-expiryC:
+			return context.DeadlineExceeded
 		case <-ctx.Done():
 			l.Debugln(c, "stopping")
 			return ctx.Err()
@@ -400,7 +467,8 @@ func permitRenewalDelay(expires, now time.Time) (time.Duration, error) {
 	if remaining <= 0 {
 		return 0, protocol.ErrPermit
 	}
-	// Reserve half of a short lease, or 30 seconds for a long lease. Recompute
-	// from the actual remaining lifetime after every join/renewal write.
-	return remaining - min(remaining/2, 30*time.Second), nil
+	// Renew with at least 90 seconds of conservative lifetime remaining.
+	// Reserve both allowed five-second clock offsets as well. Short leases
+	// still reserve half their remaining lifetime; no renewal extends a token.
+	return remaining - min(remaining/2, 100*time.Second), nil
 }

@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -107,6 +109,8 @@ func hasSessions(id syncthingprotocol.DeviceID) bool {
 }
 
 type session struct {
+	transfer     privateTransfer
+	origins      map[net.Conn]syncthingprotocol.DeviceID
 	joinDeadline time.Time
 	stop         chan struct{}
 	done         chan struct{}
@@ -128,7 +132,7 @@ type session struct {
 	closing   bool
 }
 
-func (s *session) AddConnection(conn net.Conn) bool {
+func (s *session) AddConnection(conn net.Conn, keys ...[]byte) bool {
 	if debug {
 		log.Println("New connection for", s, "from", conn.RemoteAddr())
 	}
@@ -146,6 +150,29 @@ func (s *session) AddConnection(conn net.Conn) bool {
 	case <-s.stop:
 		return false
 	default:
+	}
+	if s.transfer != nil {
+		if len(keys) != 1 {
+			return false
+		}
+		var source syncthingprotocol.DeviceID
+		switch {
+		case bytes.Equal(keys[0], s.clientkey):
+			source = s.clientid
+		case bytes.Equal(keys[0], s.serverkey):
+			source = s.serverid
+		default:
+			return false
+		}
+		if s.origins == nil {
+			s.origins = make(map[net.Conn]syncthingprotocol.DeviceID)
+		}
+		for _, old := range s.origins {
+			if old == source {
+				return false
+			}
+		}
+		s.origins[conn] = source
 	}
 	s.conns = append(s.conns, conn)
 	s.connsChan <- conn
@@ -305,10 +332,28 @@ func (s *session) proxy(c1, c2 net.Conn) error {
 	numProxies.Add(1)
 	defer numProxies.Add(-1)
 
-	buf := make([]byte, networkBufferSize)
+	size := networkBufferSize
+	if s.transfer != nil {
+		size = 16384
+	}
+	buf := make([]byte, size)
 	for {
 		c1.SetReadDeadline(time.Now().Add(networkTimeout))
 		n, err := c1.Read(buf)
+		if s.transfer != nil && n > 0 {
+			written, writeErr := s.transfer.Write(s.origins[c1], c2, buf[:n], s.stop)
+			bytesProxied.Add(int64(written))
+			if writeErr != nil {
+				return writeErr
+			}
+			if written != n {
+				return io.ErrShortWrite
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}

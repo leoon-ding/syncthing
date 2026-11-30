@@ -45,6 +45,7 @@ type internalConn struct {
 	priority      int
 	establishedAt time.Time
 	connectionID  string // set after Hello exchange
+	privateRelay  string // approved relay URI, separate from peer socket address
 }
 
 type connType int

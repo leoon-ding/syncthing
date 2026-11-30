@@ -38,12 +38,26 @@ func NewClient(uri *url.URL, certs []tls.Certificate, timeout time.Duration) (Re
 
 // NewPrivateClient registers only with a pinned, explicitly configured relay.
 // permit must return a fresh, bounded Join permit; tokens never enter the URI.
-func NewPrivateClient(uri *url.URL, certs []tls.Certificate, timeout time.Duration, permit func(context.Context) (protocol.PermitToken, error)) (RelayClient, error) {
+// It must honor cancellation. After joining, errors with Temporary() == true
+// are retried while the accepted permit remains valid; heartbeats continue and
+// cancellation/expiry cancels and joins the single outstanding issuer call.
+func NewPrivateClient(uri *url.URL, certs []tls.Certificate, timeout time.Duration, permit func(context.Context) (protocol.PermitToken, error), ready ...func()) (RelayClient, error) {
 	if uri == nil || uri.Scheme != "relay" || uri.Query().Get("id") == "" || uri.Query().Get("token") != "" || permit == nil {
 		return nil, protocol.ErrPermit
 	}
 	snapshot := *uri
 	c := newStaticClient(&snapshot, certs, make(chan protocol.SessionInvitation), timeout)
+	if len(ready) > 1 {
+		return nil, protocol.ErrPermit
+	}
+	if len(ready) == 1 {
+		c.joinedReady = ready[0]
+	}
+	// Private relays send a control heartbeat every 30 seconds. Bound loss
+	// detection to two heartbeat intervals so the owner can close attached BEP
+	// connections and reassign within the 120-second recovery budget. Public
+	// relay clients keep their historical timeout.
+	c.messageTimeout = time.Minute
 	c.permit = permit
 	c.config.NextProtos = []string{protocol.ControlledProtocolName}
 	return c, nil

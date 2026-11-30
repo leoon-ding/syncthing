@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -58,9 +59,26 @@ type privateAllocation struct {
 	session *session
 }
 
+// privateExecution is injected before listener startup. The session remains the
+// only socket/copy owner; this port owns durable admission and output credit.
+type privateExecution interface {
+	Join(protocol.Permit, protocol.PermitToken, bool) error
+	Leave(native.DeviceID)
+	Start(protocol.Permit, protocol.PermitToken) (privateTransfer, error)
+}
+type privateTransfer interface {
+	Write(native.DeviceID, net.Conn, []byte, <-chan struct{}) (int, error)
+	Close() error
+}
+
 // privateRelay owns permission replay and quotas, while session remains the
 // sole owner of native relay sockets, invitations and bidirectional copying.
 type privateRelay struct {
+	managed                bool // immutable after listener startup
+	execution              privateExecution
+	closing                bool
+	listener               net.Listener
+	listenDone             chan struct{}
 	mu                     sync.Mutex
 	issuer, audience, boot string
 	keys                   map[string]ed25519.PublicKey
@@ -115,6 +133,9 @@ func newPrivateRelay(config privateRelayConfig, id native.DeviceID) (*privateRel
 }
 
 func (p *privateRelay) verify(token protocol.PermitToken, id native.DeviceID, use string) (protocol.Permit, error) {
+	if p.managed && p.execution == nil {
+		return protocol.Permit{}, protocol.ErrPermit
+	}
 	// The target is extracted only to supply an expected field to the verifier;
 	// no existence lookup is performed until the full signature is verified.
 	if len(token) > 4096 {
@@ -134,12 +155,14 @@ func (p *privateRelay) verify(token protocol.PermitToken, id native.DeviceID, us
 	if json.Unmarshal(raw, &hint) != nil {
 		return protocol.Permit{}, protocol.ErrPermit
 	}
+	p.mu.Lock()
 	keys := make(map[string]ed25519.PublicKey, len(p.keys))
 	for id, key := range p.keys {
 		if until := p.keyNotAfter[id]; until == 0 || p.now().Unix() < until {
 			keys[id] = key
 		}
 	}
+	p.mu.Unlock()
 	return protocol.VerifyPermit(token, keys, p.issuer, p.audience, p.boot, use, id.String(), hint.Target, p.now())
 }
 
@@ -151,6 +174,9 @@ func (p *privateRelay) register(id native.DeviceID, token protocol.PermitToken, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	if p.closing {
+		return time.Time{}, errJoinPermit
+	}
 	for device, d := range p.devices {
 		if d.retain <= now.Unix() && p.registrations[device] == nil && p.counts[device] == 0 {
 			delete(p.devices, device)
@@ -164,9 +190,19 @@ func (p *privateRelay) register(id native.DeviceID, token protocol.PermitToken, 
 		if old.out != out {
 			return time.Time{}, errJoinRegistrationActive
 		}
+		if p.execution != nil {
+			if e = p.execution.Join(grant, token, true); e != nil {
+				return time.Time{}, errJoinPermit
+			}
+		}
 	} else {
 		if len(p.registrations) >= 1024 {
 			return time.Time{}, errJoinRegistrationCapacity
+		}
+		if p.execution != nil {
+			if e = p.execution.Join(grant, token, false); e != nil {
+				return time.Time{}, errJoinPermit
+			}
 		}
 		if d == nil {
 			d = &privateDevice{limiter: rate.NewLimiter(2, 4)}
@@ -183,6 +219,9 @@ func (p *privateRelay) unregister(id native.DeviceID, out chan any) {
 	p.mu.Lock()
 	if r := p.registrations[id]; r != nil && r.out == out {
 		delete(p.registrations, id)
+		if p.execution != nil {
+			p.execution.Leave(id)
+		}
 	}
 	p.mu.Unlock()
 }
@@ -201,6 +240,9 @@ func (p *privateRelay) allocate(id native.DeviceID, token protocol.PermitToken) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	if p.closing {
+		return nil, nil, false, protocol.ErrPermit
+	}
 	for id, a := range p.allocations {
 		if now.Unix() >= a.expires && a.session == nil {
 			delete(p.allocations, id)
@@ -217,10 +259,21 @@ func (p *privateRelay) allocate(id native.DeviceID, token protocol.PermitToken) 
 	if source == nil || destination == nil || source.expires <= now.Unix() || destination.expires <= now.Unix() || p.active >= 256 || p.counts[id] >= 4 || p.counts[target] >= 4 || len(p.allocations) >= 4096 || !source.limiter.AllowN(now, 1) {
 		return nil, nil, false, protocol.ErrPermit
 	}
+	var transfer privateTransfer
+	if p.execution != nil {
+		transfer, e = p.execution.Start(grant, token)
+		if e != nil {
+			return nil, nil, false, protocol.ErrPermit
+		}
+	}
 	ses := newSession(target, id, sessionLimitBps, globalLimiter)
 	if ses == nil {
+		if transfer != nil {
+			_ = transfer.Close()
+		}
 		return nil, nil, false, protocol.ErrPermit
 	}
+	ses.transfer = transfer
 	ses.joinDeadline = time.Now().Add(10 * time.Second)
 	if expiry := time.Unix(grant.ExpiresAt, 0); expiry.Before(ses.joinDeadline) {
 		ses.joinDeadline = expiry
@@ -230,6 +283,9 @@ func (p *privateRelay) allocate(id native.DeviceID, token protocol.PermitToken) 
 	p.counts[target]++
 	p.allocations[key] = &privateAllocation{hash: hash, expires: grant.ExpiresAt, session: ses}
 	ses.onDone = func() {
+		if transfer != nil {
+			_ = transfer.Close()
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.active--
@@ -390,6 +446,9 @@ func (p *privateRelay) admitSource(address net.Addr) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	if p.closing {
+		return false
+	}
 	for key, s := range p.sources {
 		if s.retain <= now.Unix() {
 			delete(p.sources, key)
@@ -415,7 +474,68 @@ type privateBufferedConn struct {
 
 func (c *privateBufferedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
 
+func (p *privateRelay) shutdown(ctx context.Context) error {
+	p.mu.Lock()
+	p.closing = true
+	listener, done := p.listener, p.listenDone
+	var sessions []*session
+	for _, a := range p.allocations {
+		if a.session != nil {
+			sessions = append(sessions, a.session)
+		}
+	}
+	p.mu.Unlock()
+	if listener != nil {
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
+	}
+	for _, s := range sessions {
+		s.abort()
+	}
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (p *privateRelay) abortManagedSessions() {
+	p.mu.Lock()
+	var sessions []*session
+	for _, a := range p.allocations {
+		if a.session != nil {
+			sessions = append(sessions, a.session)
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range sessions {
+		s.abort()
+	}
+}
+
 func (p *privateRelay) listen(listener net.Listener, config *tls.Config) {
+	p.mu.Lock()
+	if p.closing || p.listener != nil {
+		p.mu.Unlock()
+		listener.Close()
+		return
+	}
+	p.listener = listener
+	p.listenDone = make(chan struct{})
+	done := p.listenDone
+	p.mu.Unlock()
+	defer close(done)
 	var workers sync.WaitGroup
 	var mu sync.Mutex
 	connections := map[net.Conn]struct{}{}

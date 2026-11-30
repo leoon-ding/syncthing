@@ -26,6 +26,9 @@ func init() {
 	dialers["private-relay"] = privateRelayDialerFactory{}
 }
 
+// Permit acquisition runs before any socket I/O to the private relay.
+var errPrivateRelayPermit = errors.New("private relay permit unavailable")
+
 type relayDialer struct {
 	commonDialer
 	privateConnect func(context.Context, protocol.DeviceID, *url.URL) (relayprotocol.PermitToken, error)
@@ -36,11 +39,11 @@ func (d *relayDialer) Dial(ctx context.Context, id protocol.DeviceID, uri *url.U
 	var err error
 	if uri.Scheme == "private-relay" {
 		if d.privateConnect == nil {
-			return internalConn{}, errors.New("private relay unavailable")
+			return internalConn{}, errPrivateRelayPermit
 		}
 		token, e := d.privateConnect(ctx, id, uri)
 		if e != nil {
-			return internalConn{}, e
+			return internalConn{}, errors.Join(errPrivateRelayPermit, e)
 		}
 		target := *uri
 		target.Scheme = "relay"
@@ -83,7 +86,13 @@ func (d *relayDialer) Dial(ctx context.Context, id protocol.DeviceID, uri *url.U
 		return internalConn{}, err
 	}
 
-	return newInternalConn(tc, connTypeRelayClient, false, d.wanPriority), nil
+	out := newInternalConn(tc, connTypeRelayClient, false, d.wanPriority)
+	if uri.Scheme == "private-relay" {
+		snapshot := *uri
+		snapshot.Scheme = "relay"
+		out.privateRelay = snapshot.String()
+	}
+	return out, nil
 }
 
 func (d *relayDialer) Priority(_ string) int {
