@@ -102,6 +102,7 @@ type managedRequest struct {
 	MeterInstance string            `json:"meter_instance,omitempty"`
 }
 type managedPolicy struct {
+	LowRate    bool   `json:"allow_low_bandwidth,omitempty"`
 	Node       string `json:"node_id"`
 	Kind       string `json:"kind"`
 	Mode       string `json:"mode"`
