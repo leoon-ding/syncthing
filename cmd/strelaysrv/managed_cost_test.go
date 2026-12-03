@@ -306,7 +306,11 @@ func executionTestAdmission(m *managedExecution, id int) managedAdmission {
 
 func executionTestTransfer(t *testing.T, m *managedExecution, id int) *managedTransfer {
 	t.Helper()
-	a := executionTestAdmission(m, id)
+	return executionStartTestAdmission(t, m, id, executionTestAdmission(m, id))
+}
+
+func executionStartTestAdmission(t *testing.T, m *managedExecution, id int, a managedAdmission) *managedTransfer {
+	t.Helper()
 	if err := m.install(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -1322,6 +1326,23 @@ func TestManagedExecutionRejectsCorruption(t *testing.T) {
 	}
 }
 
+func TestManagedExecutionWriteSize(t *testing.T) {
+	for _, tc := range []struct {
+		rate        uint64
+		limit, want int
+	}{
+		{1, executionMaxFrame, 1},
+		{20000, executionMaxFrame, 5000},
+		{^uint64(0), executionMaxFrame + 1, executionMaxFrame},
+		{^uint64(0), 7, 7},
+		{^uint64(0), 0, 0},
+	} {
+		if got := executionWriteSize(tc.rate, tc.limit); got != tc.want {
+			t.Errorf("rate %d limit %d: got %d, want %d", tc.rate, tc.limit, got, tc.want)
+		}
+	}
+}
+
 func TestManagedExecutionLowBandwidth(t *testing.T) {
 	m := executionTestOwner(t)
 	p := managedPolicy{Period: m.period, Start: m.start, End: m.end, Bandwidth: 20000, Capacity: 2, Mode: "enabled"}
@@ -1382,4 +1403,48 @@ func TestManagedExecutionLowRateCancelAfterPartialFrame(t *testing.T) {
 	if err = m.db.QueryRow("SELECT spent, (SELECT count(*) FROM execution_blocks) FROM execution_budgets").Scan(&spent, &blocks); err != nil || spent != n || blocks != 0 {
 		t.Fatal("unsettled cancellation", spent, blocks, err)
 	}
+}
+
+// At 4 KiB/s, 32 queued 1 KiB writes need eight seconds even with
+// immediately writable sockets. They must keep their FIFO turns.
+func TestManagedExecutionLowRateQueueProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := executionTestOwner(t)
+		p := managedPolicy{Period: m.period, Start: m.start, End: m.end, Bandwidth: 4096, LowRate: true, Capacity: 32, Mode: "enabled"}
+		if err := m.configure(p, managedBinding{Revision: 2, Grant: 32 * executionMiB}, true); err != nil {
+			t.Fatal(err)
+		}
+		var transfers []*managedTransfer
+		for i := 1; i <= 32; i++ {
+			a := executionTestAdmission(m, i)
+			source := []byte(fmt.Sprintf("source-%d", i))
+			target := []byte(fmt.Sprintf("target-%d", i))
+			a.Subject, a.Target = executionDigest(source), executionDigest(target)
+			a.Native, a.NativeTarget = native.NewDeviceID(source).String(), native.NewDeviceID(target).String()
+			transfers = append(transfers, executionStartTestAdmission(t, m, i, a))
+		}
+		start := make(chan struct{})
+		results := make(chan error, len(transfers))
+		for _, x := range transfers {
+			source, err := native.DeviceIDFromString(x.grant.Native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				<-start
+				n, err := x.Write(source, &executionPartialConn{n: 1024}, make([]byte, 1024), nil)
+				if err == nil && n != 1024 {
+					err = io.ErrShortWrite
+				}
+				results <- err
+			}()
+		}
+		m.nodeBucket = executionBucket{at: time.Now()}
+		close(start)
+		for range cap(results) {
+			if err := <-results; err != nil {
+				t.Errorf("queued write: %v", err)
+			}
+		}
+	})
 }

@@ -28,6 +28,7 @@ import (
 )
 
 const executionMiB = 1 << 20
+const executionMaxFrame = 16 << 10
 
 var errExecutionSealed = errors.New("managed relay execution unavailable")
 
@@ -317,8 +318,10 @@ func (m *managedExecution) configure(p managedPolicy, b managedBinding, enabled 
 // completed slow stream from jumping ahead of an already waiting healthy one.
 // Actual writes are outside the lock and retain an absolute two-second limit.
 func (m *managedExecution) acquire(stop <-chan struct{}, length int, session string) (*executionBlock, error) {
-	limit := time.NewTimer(5 * time.Second)
+	const stallTimeout = 5 * time.Second
+	limit := time.NewTimer(stallTimeout)
 	defer limit.Stop()
+	var head chan struct{}
 	ticket := make(chan struct{})
 	m.mu.Lock()
 	if len(m.waiters) >= 512 {
@@ -349,7 +352,13 @@ func (m *managedExecution) acquire(stop <-chan struct{}, length int, session str
 			m.mu.Unlock()
 			return nil, errExecutionSealed
 		}
-		if m.waiters[0] == ticket && m.pending < 2 {
+		// A low-rate queue may take longer than five seconds to drain.
+		// Only FIFO progress renews the stall timeout, never an unrelated wake.
+		if head != m.waiters[0] {
+			head = m.waiters[0]
+			limit.Reset(stallTimeout)
+		}
+		if head == ticket && m.pending < 2 {
 			var remaining int64
 			err := m.db.QueryRow(`SELECT approved-spent-(SELECT coalesce(sum(reserved),0) FROM execution_blocks WHERE instance=b.instance AND period=b.period) FROM execution_budgets b WHERE instance=? AND period=?`, m.instance, m.period).Scan(&remaining)
 			if err != nil {
@@ -411,7 +420,12 @@ func (m *managedExecution) acquire(stop <-chan struct{}, length int, session str
 		case <-stop:
 			return nil, context.Canceled
 		case <-limit.C:
-			return nil, context.DeadlineExceeded
+			m.mu.Lock()
+			stalled := m.waiters[0] == head
+			m.mu.Unlock()
+			if stalled {
+				return nil, context.DeadlineExceeded
+			}
 		}
 	}
 }
@@ -428,7 +442,8 @@ func executionFill(b executionBucket, now time.Time, rate, burst float64) execut
 // Target a quarter-second of nominal output per write, rounded down to
 // whole bytes with a one-byte minimum. Normal rates retain full frames.
 func executionWriteSize(rate uint64, limit int) int {
-	return int(min(uint64(limit), max(uint64(1), rate/4)))
+	chunk := int(min(max(uint64(1), rate/4), executionMaxFrame))
+	return min(limit, chunk)
 }
 
 func (m *managedExecution) rate(id string, limit int, deadline time.Time, stop <-chan struct{}) (int, error) {
@@ -449,7 +464,7 @@ func (m *managedExecution) rate(id string, limit int, deadline time.Time, stop <
 			return 0, errExecutionSealed
 		}
 		n := executionWriteSize(m.bandwidth, limit)
-		m.nodeBucket = executionFill(m.nodeBucket, now, float64(m.bandwidth), max(16384, float64(m.bandwidth)-256*1024))
+		m.nodeBucket = executionFill(m.nodeBucket, now, float64(m.bandwidth), max(executionMaxFrame, float64(m.bandwidth)-256*1024))
 		bucket := executionFill(m.sessions[id], now, executionMiB, executionMiB-128*1024)
 		if m.nodeBucket.tokens >= float64(n) && bucket.tokens >= float64(n) {
 			m.nodeBucket.tokens -= float64(n)
@@ -534,7 +549,7 @@ func (x *managedTransfer) Write(source native.DeviceID, destination net.Conn, pa
 	} else if source.String() != x.grant.Native {
 		return 0, errExecutionSealed
 	}
-	if len(payload) == 0 || len(payload) > 16384 {
+	if len(payload) == 0 || len(payload) > executionMaxFrame {
 		return 0, errExecutionSealed
 	}
 	total := 0
