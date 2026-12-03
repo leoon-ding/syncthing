@@ -73,6 +73,9 @@ type executionBlock struct {
 	id       int64
 	period   string
 	reserved int
+	// The socket deadline starts when this write owns durable credit.
+	size     int
+	deadline time.Time
 }
 
 type managedMeter struct {
@@ -263,7 +266,7 @@ func (m *managedExecution) configure(p managedPolicy, b managedBinding, enabled 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.budgetTime()
-	if m.clockFenced || m.failed || m.closed || !managedName.MatchString(p.Period) || p.Start <= 0 || p.End <= p.Start || p.End-p.Start > 86400 || p.Bandwidth < executionMiB || p.Bandwidth > 1<<40 || p.Capacity < 1 || p.Capacity > 256 || enabled && (now.Unix() < p.Start || now.Unix() >= p.End) {
+	if m.clockFenced || m.failed || m.closed || !managedName.MatchString(p.Period) || p.Start <= 0 || p.End <= p.Start || p.End-p.Start > 86400 || p.Bandwidth == 0 || (!p.LowRate && p.Bandwidth < executionMiB) || p.Bandwidth > 1<<40 || p.Capacity < 1 || p.Capacity > 256 || enabled && (now.Unix() < p.Start || now.Unix() >= p.End) {
 		return errExecutionSealed
 	}
 	if m.period != "" && m.period != p.Period && (m.pending != 0 || now.Unix() < m.end || p.Start < m.end) {
@@ -313,7 +316,7 @@ func (m *managedExecution) configure(p managedPolicy, b managedBinding, enabled 
 // reservation. At most two outputs hold credit. FIFO acquisition prevents a
 // completed slow stream from jumping ahead of an already waiting healthy one.
 // Actual writes are outside the lock and retain an absolute two-second limit.
-func (m *managedExecution) acquire(stop <-chan struct{}, length int) (*executionBlock, error) {
+func (m *managedExecution) acquire(stop <-chan struct{}, length int, session string) (*executionBlock, error) {
 	limit := time.NewTimer(5 * time.Second)
 	defer limit.Stop()
 	ticket := make(chan struct{})
@@ -354,11 +357,12 @@ func (m *managedExecution) acquire(stop <-chan struct{}, length int) (*execution
 				m.mu.Unlock()
 				return nil, err
 			}
-			if remaining < int64(length) && m.pending == 0 {
+			required := int64(executionWriteSize(m.bandwidth, length))
+			if remaining < required && m.pending == 0 {
 				m.mu.Unlock()
 				return nil, errExecutionSealed
 			}
-			if remaining >= int64(length) {
+			if remaining >= required {
 				if !m.storage(90) {
 					m.mu.Unlock()
 					return nil, errExecutionSealed
@@ -392,7 +396,12 @@ func (m *managedExecution) acquire(stop <-chan struct{}, length int) (*execution
 				m.pending++
 				m.wake()
 				m.mu.Unlock()
-				return &b, nil
+				// Keep the FIFO position until tokens are charged. Independent
+				// writers otherwise race for each refill and can starve a peer
+				// until its socket deadline. Only the token wait is serialized.
+				b.deadline = time.Now().Add(2 * time.Second)
+				b.size, err = m.rate(session, min(length, b.reserved), b.deadline, stop)
+				return &b, err
 			}
 		}
 		changed := m.changed
@@ -416,31 +425,38 @@ func executionFill(b executionBucket, now time.Time, rate, burst float64) execut
 	return b
 }
 
-func (m *managedExecution) rate(id string, n int, deadline time.Time, stop <-chan struct{}) error {
+// Target a quarter-second of nominal output per write, rounded down to
+// whole bytes with a one-byte minimum. Normal rates retain full frames.
+func executionWriteSize(rate uint64, limit int) int {
+	return int(min(uint64(limit), max(uint64(1), rate/4)))
+}
+
+func (m *managedExecution) rate(id string, limit int, deadline time.Time, stop <-chan struct{}) (int, error) {
 	for {
 		select {
 		case <-stop:
-			return context.Canceled
+			return 0, context.Canceled
 		default:
 		}
 		now := time.Now()
 		if !now.Before(deadline) {
-			return context.DeadlineExceeded
+			return 0, context.DeadlineExceeded
 		}
 		m.mu.Lock()
 		m.budgetTime()
 		if m.clockFenced || m.failed || m.closed {
 			m.mu.Unlock()
-			return errExecutionSealed
+			return 0, errExecutionSealed
 		}
-		m.nodeBucket = executionFill(m.nodeBucket, now, float64(m.bandwidth), float64(m.bandwidth)-256*1024)
+		n := executionWriteSize(m.bandwidth, limit)
+		m.nodeBucket = executionFill(m.nodeBucket, now, float64(m.bandwidth), max(16384, float64(m.bandwidth)-256*1024))
 		bucket := executionFill(m.sessions[id], now, executionMiB, executionMiB-128*1024)
 		if m.nodeBucket.tokens >= float64(n) && bucket.tokens >= float64(n) {
 			m.nodeBucket.tokens -= float64(n)
 			bucket.tokens -= float64(n)
 			m.sessions[id] = bucket
 			m.mu.Unlock()
-			return nil
+			return n, nil
 		}
 		wait := max((float64(n)-m.nodeBucket.tokens)/float64(m.bandwidth), (float64(n)-bucket.tokens)/executionMiB)
 		m.sessions[id] = bucket
@@ -450,7 +466,7 @@ func (m *managedExecution) rate(id string, n int, deadline time.Time, stop <-cha
 		case <-timer.C:
 		case <-stop:
 			timer.Stop()
-			return context.Canceled
+			return 0, context.Canceled
 		}
 	}
 }
@@ -521,31 +537,42 @@ func (x *managedTransfer) Write(source native.DeviceID, destination net.Conn, pa
 	if len(payload) == 0 || len(payload) > 16384 {
 		return 0, errExecutionSealed
 	}
-	if err := waitExecutionSocket(destination, &x.configure[side]); err != nil {
-		return 0, errors.Join(err, x.settle(nil, direction, subject, len(payload), 0))
-	}
-	b, err := m.acquire(stop, len(payload))
-	if err != nil {
-		return 0, errors.Join(err, x.settle(nil, direction, subject, len(payload), 0))
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	written := 0
-	if err = m.rate(x.grant.ID, len(payload), deadline, stop); err == nil {
-		if err = destination.SetWriteDeadline(deadline); err == nil {
-			written, err = destination.Write(payload)
+	total := 0
+	for len(payload) > 0 {
+		if err := waitExecutionSocket(destination, &x.configure[side]); err != nil {
+			return total, errors.Join(err, x.settle(nil, direction, subject, len(payload), 0))
 		}
+		b, err := m.acquire(stop, len(payload), x.grant.ID)
+		if err != nil {
+			return total, errors.Join(err, x.settle(b, direction, subject, len(payload), 0))
+		}
+		size := b.size
+		written := 0
+		if err = destination.SetWriteDeadline(b.deadline); err == nil {
+			written, err = destination.Write(payload[:size])
+		}
+		if written < 0 || written > size {
+			m.mu.Lock()
+			m.failed = true
+			m.wake()
+			m.mu.Unlock()
+			return total, errExecutionSealed
+		}
+		total += written
+		if err == nil && written != size {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			// The proxy already read the entire frame. Count the unsent tail
+			// as failed exactly once, and spend only the actual socket output.
+			return total, errors.Join(err, x.settle(b, direction, subject, len(payload), written))
+		}
+		if err = x.settle(b, direction, subject, size, written); err != nil {
+			return total, err
+		}
+		payload = payload[size:]
 	}
-	if written < 0 || written > len(payload) {
-		m.mu.Lock()
-		m.failed = true
-		m.wake()
-		m.mu.Unlock()
-		return 0, errExecutionSealed
-	}
-	if err == nil && written != len(payload) {
-		err = io.ErrShortWrite
-	}
-	return written, errors.Join(err, x.settle(b, direction, subject, len(payload), written))
+	return total, nil
 }
 
 func (x *managedTransfer) settle(b *executionBlock, direction, subject string, read, written int) error {

@@ -105,7 +105,7 @@ func TestManagedPolicyCommitErrorFencesExecution(t *testing.T) {
 	if _, err := execution.Start(permit, "2"); !errors.Is(err, errExecutionSealed) {
 		t.Errorf("old permit: got %v, want execution sealed", err)
 	}
-	if _, err := execution.acquire(nil, 1); !errors.Is(err, errExecutionSealed) {
+	if _, err := execution.acquire(nil, 1, "test-transfer"); !errors.Is(err, errExecutionSealed) {
 		t.Errorf("new credit: got %v, want execution sealed", err)
 	}
 	finish()
