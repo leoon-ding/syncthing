@@ -29,6 +29,27 @@ import (
 	"time"
 )
 
+func TestPrivateClientStringTracksRegistration(t *testing.T) {
+	uri := &url.URL{Scheme: "relay", Host: "relay.example:22067"}
+	c := &staticClient{uri: uri, permit: func(context.Context) (protocol.PermitToken, error) {
+		panic("formatting must not request a permit")
+	}}
+	prefix := fmt.Sprintf("StaticClient:%p@", c)
+	check := func(want string) {
+		t.Helper()
+		if got := c.String(); got != prefix+want {
+			t.Fatalf("got %q, want %q", got, prefix+want)
+		}
+	}
+	check("<unjoined>")
+	c.joined.Store(true)
+	check(uri.String())
+	c.joined.Store(false)
+	check("<unjoined>")
+	c.permit = nil // Public static clients always expose their configured URI.
+	check(uri.String())
+}
+
 func TestPrivateRegistrationCancelAndIdentityPin(t *testing.T) {
 	cert := func() tls.Certificate {
 		pub, key, _ := ed25519.GenerateKey(rand.Reader)
