@@ -266,7 +266,11 @@ func (c *staticClient) serveWithRenewal(ctx context.Context, renew <-chan time.T
 }
 
 func (c *staticClient) String() string {
-	return fmt.Sprintf("StaticClient:%p@%s", c, c.URI())
+	uri := c.URI()
+	if uri == nil {
+		return fmt.Sprintf("StaticClient:%p@<unjoined>", c)
+	}
+	return fmt.Sprintf("StaticClient:%p@%s", c, uri)
 }
 
 func (c *staticClient) URI() *url.URL {
