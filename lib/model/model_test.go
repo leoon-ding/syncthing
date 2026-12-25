@@ -4335,6 +4335,14 @@ func TestClusterConfigFenceDoesNotWithdrawAdvertisedFolder(t *testing.T) {
 	cfg, _ := newDefaultCfgWrapper(t)
 	m := setupModel(t, cfg, new(FolderAccess))
 	defer cleanupModel(m)
+	reopen := func() {
+		t.Helper()
+		// Waiting for configuration changes does not drain in-flight index work.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		must(t, m.folderAccess.Drain(ctx, device1, "default"))
+		must(t, m.folderAccess.Open(device1, "default"))
+	}
 	conn := newFakeConnection(device1, m)
 	m.AddConnection(conn, protocol.Hello{})
 	cc := &protocol.ClusterConfig{Folders: []protocol.Folder{{ID: "default", Devices: []protocol.Device{{ID: myID}, {ID: device1}}}}}
@@ -4361,9 +4369,7 @@ func TestClusterConfigFenceDoesNotWithdrawAdvertisedFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Wait()
-	if err := m.folderAccess.Open(device1, "default"); err != nil {
-		t.Fatal(err)
-	}
+	reopen()
 	if err := m.Index(conn, &protocol.Index{Folder: "default"}); err != nil {
 		t.Fatal("resume lost advertised folder", err)
 	}
@@ -4372,9 +4378,7 @@ func TestClusterConfigFenceDoesNotWithdrawAdvertisedFolder(t *testing.T) {
 	if err := m.ClusterConfig(conn, &protocol.ClusterConfig{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.folderAccess.Open(device1, "default"); err != nil {
-		t.Fatal(err)
-	}
+	reopen()
 	if err := m.Index(conn, &protocol.Index{Folder: "default"}); err == nil {
 		t.Fatal("withdrawn folder retained")
 	}
