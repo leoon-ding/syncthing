@@ -20,6 +20,7 @@ import (
 	"github.com/syncthing/syncthing/lib/stats"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1145,7 +1146,7 @@ func TestCanceledManagedAdmissionInterruptsBlockedTransport(t *testing.T) {
 					conn.privateRelay = "relay://fixture"
 				}
 				owner := &admissionCloseOwner{writeDone: writeDone, closed: make(chan struct{})}
-				stop := closeOnAdmissionCancellation(ctx, conn, owner)
+				stop := closeOnAdmissionCancellation(ctx, conn, owner, nil)
 				defer stop()
 				cancel()
 				synctest.Wait()
@@ -1161,6 +1162,158 @@ func TestCanceledManagedAdmissionInterruptsBlockedTransport(t *testing.T) {
 				left.Close()
 				synctest.Wait()
 				<-owner.closed
+			})
+		})
+	}
+}
+
+type pathTestModel struct {
+	Model
+	added chan protocol.Connection
+}
+
+func (m pathTestModel) OnHello(protocol.DeviceID, net.Addr, protocol.Hello) error { return nil }
+func (m pathTestModel) AddConnection(c protocol.Connection, _ protocol.Hello)     { m.added <- c }
+func (m pathTestModel) Closed(protocol.Connection, error)                         {}
+
+// Delay the asynchronous transport interruption to exercise the interval
+// between path revocation and Close.
+type heldDeadlinePipe struct {
+	admissionPipe
+	resume <-chan struct{}
+}
+
+func (p heldDeadlinePipe) SetDeadline(t time.Time) error {
+	if !t.IsZero() { // Hello clears the handshake deadline.
+		<-p.resume
+	}
+	return p.Conn.SetDeadline(t)
+}
+
+func TestPathAdmission(t *testing.T) {
+	for _, mode := range []string{"deny", "nil", "canceled", "revoked", "before-close", "legacy", "private-deny", "private-path", "private-relay", "private-detached", "private-race"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("path-peer"))
+				cfg := config.New(protocol.LocalDeviceID)
+				cfg.Devices = append(cfg.Devices, config.DeviceConfiguration{DeviceID: id})
+				wrapped := config.Wrap("", cfg, protocol.LocalDeviceID, events.NoopLogger)
+				model := pathTestModel{added: make(chan protocol.Connection, 1)}
+				s := &service{cfg: wrapped, model: model, hellos: make(chan *connWithHello),
+					limiter: newLimiter(protocol.LocalDeviceID, wrapped), dialNowDevices: make(map[protocol.DeviceID]struct{})}
+				defer wrapped.Unsubscribe(s.limiter)
+				left, right := net.Pipe()
+				defer right.Close()
+				c := newInternalConn(admissionPipe{left}, connTypeQUICServer, true, 10)
+				want := ConnectionPath{Transport: "quic", Inbound: true, Evidence: PathNonRelay}
+				if mode == "before-close" {
+					resume := make(chan struct{})
+					defer close(resume)
+					c.tlsConn = heldDeadlinePipe{admissionPipe{left}, resume}
+				}
+				if mode == "deny" || strings.HasPrefix(mode, "private-") {
+					c.connType, c.privateRelay, c.isLocal = connTypeRelayClient, "relay://test", false
+					want = ConnectionPath{Transport: "relay", Evidence: PathRelay}
+				}
+				var releases []string
+				var revoke, revokePrivate context.CancelFunc
+				activated := 0
+				s.options.Admit = func(parent context.Context, _ protocol.DeviceID, _ *x509.Certificate, _ bool) (context.Context, func(), error) {
+					return parent, func() { releases = append(releases, "auth") }, nil
+				}
+				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+					done := func() { releases = append(releases, "private") }
+					if mode == "private-deny" {
+						return nil, nil, done, context.Canceled
+					}
+					if !strings.HasPrefix(mode, "private-") {
+						t.Error("private admission reached after rejection")
+					}
+					if mode == "private-detached" || mode == "private-race" {
+						parent = ctx // Simulate a private hook that loses the path parent.
+					}
+					scope, cancel := context.WithCancel(parent)
+					revokePrivate = cancel
+					if mode == "private-race" {
+						revoke()
+					}
+					return scope, func() { activated++ }, func() { cancel(); done() }, nil
+				}
+				if mode != "legacy" {
+					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, func(), error) {
+						if peer != id || path != want {
+							t.Errorf("got %v %v, want %v %v", peer, path, id, want)
+						}
+						scope, cancel := context.WithCancel(parent)
+						revoke = cancel
+						done := func() { cancel(); releases = append(releases, "path") }
+						switch mode {
+						case "deny":
+							return scope, done, errors.New("path denied")
+						case "nil":
+							return nil, done, nil
+						case "canceled":
+							cancel()
+						}
+						return scope, done, nil
+					}
+				}
+				go s.handleHellos(ctx)
+				s.hellos <- &connWithHello{c: c, remoteID: id, remoteCert: &x509.Certificate{}}
+				synctest.Wait()
+				expected := "[path auth]"
+				switch mode {
+				case "revoked", "before-close", "legacy", "private-path", "private-relay", "private-detached":
+					if len(model.added) != 1 || len(releases) != 0 {
+						t.Fatal("premature rejection or release", releases)
+					}
+					conn := <-model.added
+					if strings.HasPrefix(mode, "private-") {
+						expected = "[private path auth]"
+						if activated != 1 {
+							t.Fatal("activation count", activated)
+						}
+						conn.Start()
+						if mode == "private-relay" {
+							revokePrivate()
+						} else {
+							revoke()
+						}
+					} else if mode == "legacy" {
+						expected = "[auth]"
+						conn.Close(context.Canceled)
+					} else if mode == "before-close" {
+						conn.Start()
+						revoke()
+						go conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+					} else {
+						// Hold the first frame in the transport. Revocation must
+						// free this slot without waiting for a peer read.
+						conn.Start()
+						go conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+						synctest.Wait()
+						revoke()
+					}
+					synctest.Wait()
+					select {
+					case <-conn.Closed():
+					default:
+						t.Fatal("connection remained open")
+					}
+				case "private-deny", "private-race":
+					if activated != 0 {
+						t.Error("activated rejected path")
+					}
+					expected = "[private path auth]"
+				}
+				if len(model.added) != 0 || s.numConnectionsForDevice(id) != 0 || fmt.Sprint(releases) != expected {
+					t.Fatalf("published=%d active=%d released=%v", len(model.added), s.numConnectionsForDevice(id), releases)
+				}
+				if n, err := right.Read(make([]byte, 1)); n != 0 || err == nil {
+					t.Fatal("unexpected payload", n, err)
+				}
 			})
 		})
 	}

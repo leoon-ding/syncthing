@@ -151,6 +151,7 @@ type Options struct {
 	PrivateRelayDemand func(context.Context)
 	// PrivateAdmit pins the listener for an authenticated BEP. Activation is
 	// reported after model attachment; release follows the connection's Closed.
+	// Its scope must derive from the supplied context, including path admission.
 	PrivateAdmit func(context.Context, protocol.DeviceID, string) (context.Context, func(), func(), error)
 	// SingleWANConnection reserves the embedding run's second per-peer slot for
 	// path upgrades. LAN connections and hosts without this hook keep the
@@ -180,6 +181,12 @@ type Options struct {
 	// Admit registers authenticated connection work before it becomes visible
 	// to the model. Its context cancels the connection; release follows Closed.
 	Admit func(context.Context, protocol.DeviceID, *x509.Certificate, bool) (context.Context, func(), error)
+	// AdmitPath runs for all authenticated paths, including LAN, after Admit
+	// and before private relay activation or model attachment. The returned
+	// context must derive from the supplied scope. Cancel it to revoke this
+	// connection's payload admission and close it. Release follows rejection
+	// or Closed. A nil hook preserves the existing standalone behavior.
+	AdmitPath func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error)
 }
 
 type Service interface {
@@ -379,16 +386,23 @@ func (s *service) handleConns(ctx context.Context) error {
 	}
 }
 
-func closeOnAdmissionCancellation(ctx context.Context, c internalConn, owner protocol.Connection) func() bool {
-	return context.AfterFunc(ctx, func() {
-		if c.privateRelay != "" {
-			// A revoked assignment must interrupt blocked transport I/O before
-			// graceful BEP close. Otherwise its old slot can reject the healthy
-			// replacement while Close waits for the failed path's write timeout.
+func closeOnAdmissionCancellation(ctx context.Context, c internalConn, owner protocol.Connection, path context.Context) func() {
+	interrupt := func() {
+		if path != nil || c.privateRelay != "" {
+			// Interrupt blocked I/O so a revoked path cannot hold its upgrade slot.
 			_ = c.SetDeadline(time.Now())
 		}
 		owner.Close(context.Canceled)
-	})
+	}
+	if path != nil && path.Done() != ctx.Done() {
+		// A private relay must not replace the original path lifetime.
+		once := sync.OnceFunc(interrupt)
+		stopPath := context.AfterFunc(path, once)
+		stopRelay := context.AfterFunc(ctx, once)
+		return func() { stopPath(); stopRelay() }
+	}
+	stop := context.AfterFunc(ctx, interrupt)
+	return func() { stop() }
 }
 
 func (s *service) helloForDevice(remoteID protocol.DeviceID) protocol.Hello {
@@ -534,11 +548,15 @@ func (s *service) handleHellos(ctx context.Context) error {
 		}
 		admissionCtx := ctx
 		release := func() {}
+		addRelease := func(done func()) {
+			if done != nil {
+				prior := release
+				release = func() { done(); prior() }
+			}
+		}
 		if s.options.Admit != nil {
 			scope, done, err := s.options.Admit(ctx, remoteID, remoteCert, c.IsLocal())
-			if done != nil {
-				release = done
-			}
+			addRelease(done)
 			if err != nil || scope == nil {
 				c.Close()
 				release()
@@ -546,16 +564,21 @@ func (s *service) handleHellos(ctx context.Context) error {
 			}
 			admissionCtx = scope
 		}
+		var pathCtx context.Context
+		if s.options.AdmitPath != nil {
+			scope, done, err := s.options.AdmitPath(admissionCtx, remoteID, c.path())
+			addRelease(done)
+			if err != nil || scope == nil || scope.Err() != nil {
+				c.Close()
+				release()
+				continue
+			}
+			pathCtx, admissionCtx = scope, scope
+		}
 		activated := func() {}
 		if c.privateRelay != "" && s.options.PrivateAdmit != nil {
 			scope, ready, done, err := s.options.PrivateAdmit(admissionCtx, remoteID, c.privateRelay)
-			prior := release
-			release = func() {
-				if done != nil {
-					done()
-				}
-				prior()
-			}
+			addRelease(done)
 			if err != nil || scope == nil {
 				c.Close()
 				release()
@@ -566,7 +589,8 @@ func (s *service) handleHellos(ctx context.Context) error {
 				activated = ready
 			}
 		}
-		if admissionCtx.Err() != nil {
+		revoked := func() bool { return admissionCtx.Err() != nil || (pathCtx != nil && pathCtx.Err() != nil) }
+		if revoked() {
 			c.Close()
 			release()
 			continue
@@ -588,18 +612,24 @@ func (s *service) handleHellos(ctx context.Context) error {
 				return s.options.FolderAnnouncementAdmit(ctx, remoteID, folder, paused)
 			}
 		}
-		protoConn := protocol.NewConnectionWithAnnouncement(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, announce, folderAdmit)
-		stopAdmission := closeOnAdmissionCancellation(admissionCtx, c, protoConn)
+		admission := protocol.ConnectionAdmission{Announcement: announce, Folder: folderAdmit}
+		if pathCtx != nil {
+			admission.Revoked = pathCtx.Done()
+			if pathCtx.Done() != admissionCtx.Done() {
+				admission.RelayRevoked = admissionCtx.Done()
+			}
+		}
+		protoConn := protocol.NewConnectionWithAdmission(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, admission)
 		s.admissionMu.Lock()
-		if s.quiescing {
+		if s.quiescing || revoked() {
 			s.admissionMu.Unlock()
-			stopAdmission()
 			c.Close()
 			release()
 			continue
 		}
 		s.accountAddedConnection(protoConn, hello, s.cfg.Options().ConnectionPriorityUpgradeThreshold)
 		s.admissionMu.Unlock()
+		stopAdmission := closeOnAdmissionCancellation(admissionCtx, c, protoConn, pathCtx)
 		go func() {
 			<-protoConn.Closed()
 			stopAdmission()
