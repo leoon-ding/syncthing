@@ -2193,3 +2193,58 @@ func TestPayloadAdmissionIndexWithoutFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyIndexWaitsForSlot(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, phase := range []string{"cancel", "close", "handoff"} {
+			t.Run(fmt.Sprintf("update=%v/%s", update, phase), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c := &rawConnection{idxGate: make(chan struct{}, 1), indexBox: make(chan asyncMessage), closed: make(chan struct{})}
+					c.idxGate <- struct{}{}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					files := []FileInfo{{Name: "before"}}
+					result := make(chan error, 1)
+					go func() {
+						if update {
+							result <- c.IndexUpdate(ctx, &IndexUpdate{Folder: "test", Files: files})
+						} else {
+							result <- c.Index(ctx, &Index{Folder: "test", Files: files})
+						}
+					}()
+					synctest.Wait()
+					// The producer is blocked on the slot. Change a field copied
+					// by toWire to observe when that copy happens without heap thresholds.
+					var want error
+					switch phase {
+					case "cancel":
+						cancel()
+						want = context.Canceled
+					case "close":
+						close(c.closed)
+						want = ErrClosed
+					case "handoff":
+						files[0].Name = "after"
+						<-c.idxGate
+						msg := <-c.indexBox
+						if msg.written != nil {
+							t.Fatal("legacy sender waited for writer completion")
+						}
+						var got string
+						if update {
+							got = msg.msg.(*bep.IndexUpdate).Files[0].Name
+						} else {
+							got = msg.msg.(*bep.Index).Files[0].Name
+						}
+						if got != "after" {
+							t.Fatalf("converted index before acquiring slot: %q", got)
+						}
+					}
+					if err := <-result; !errors.Is(err, want) {
+						t.Fatalf("got %v, want %v", err, want)
+					}
+				})
+			})
+		}
+	}
+}

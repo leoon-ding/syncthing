@@ -18,6 +18,7 @@ import (
 	relayprotocol "github.com/syncthing/syncthing/lib/relay/protocol"
 	"github.com/syncthing/syncthing/lib/semaphore"
 	"github.com/syncthing/syncthing/lib/stats"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -1313,6 +1314,112 @@ func TestPathAdmission(t *testing.T) {
 				}
 				if n, err := right.Read(make([]byte, 1)); n != 0 || err == nil {
 					t.Fatal("unexpected payload", n, err)
+				}
+			})
+		})
+	}
+}
+
+func TestDialPathSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		alternative      bool
+		want             connType
+		checks, releases int
+	}{
+		{"alternative", true, connTypeQUICClient, 1, 2},
+		{"no-alternative", false, -1, 1, 1},
+		{"legacy", true, connTypeTCPClient, 0, 1},
+		{"private-relay", false, connTypeRelayClient, 0, 1},
+		{"wrong-peer", false, -1, 0, 1},
+		{"canceled", false, -1, 1, 1},
+		{"canceled-denied", false, -1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s := &service{connectionStatusHandler: newConnectionStatusHandler()}
+				releases, checks := 0, 0
+				s.options.BeforeDial = func(ctx context.Context, _ protocol.DeviceID, _ string, _ bool) (context.Context, func(), error) {
+					return ctx, func() { releases++ }, nil
+				}
+				s.options.PrivateFailure = func(protocol.DeviceID, string) { t.Error("policy rejection reported as relay failure") }
+				if tc.name != "legacy" {
+					s.options.AllowTCPPath = func(peer protocol.DeviceID, path ConnectionPath) bool {
+						checks++
+						if peer != id || path.Inbound || path.Transport != "tcp" {
+							t.Error("unexpected dial path", peer, path)
+						}
+						if tc.name == "canceled" || tc.name == "canceled-denied" {
+							cancel()
+							return tc.name == "canceled"
+						}
+						return path.Evidence == PathDirect
+					}
+					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error) {
+						t.Error("reserved a connection before Hello")
+						return nil, nil, context.Canceled
+					}
+				}
+
+				// A wrapped outgoing TCP connection has no direct path evidence.
+				// The lower-priority QUIC target must stay eligible in this round.
+				target := func(kind connType, scheme string, priority int) (dialTarget, net.Conn) {
+					left, right := net.Pipe()
+					t.Cleanup(func() { left.Close(); right.Close() })
+					d := &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						conn := newInternalConn(admissionIdentityConn{left, cert, func() {}}, kind, kind != connTypeRelayClient, priority)
+						if scheme == "private-relay" {
+							conn.privateRelay = "relay://127.0.0.1:22000"
+						}
+						return conn, nil
+					}}
+					u := &url.URL{Scheme: scheme, Host: "127.0.0.1:22000"}
+					return dialTarget{deviceID: id, uri: u, addr: u.String(), dialer: d, priority: priority}, right
+				}
+				kind, scheme := connTypeTCPClient, "tcp"
+				if tc.name == "private-relay" {
+					// A policy change after BeforeDial must reach final admission.
+					// Closing before Hello would trigger PrivateFailure on the peer.
+					kind, scheme = connTypeRelayClient, "private-relay"
+				}
+				first, peer := target(kind, scheme, 10)
+				if tc.name == "wrong-peer" {
+					first.deviceID = protocol.NewDeviceID([]byte("other"))
+				}
+				targets := []dialTarget{first}
+				if tc.alternative {
+					alt, _ := target(connTypeQUICClient, "quic", 20)
+					targets = append(targets, alt)
+				}
+				s.setConnectionStatus(first.addr, nil)
+				got, ok := s.dialParallel(ctx, id, targets, semaphore.New(2))
+				if ok {
+					defer got.Close()
+				}
+				status, recorded := s.ConnectionStatus()[first.addr]
+				if ctx.Err() != nil && (!recorded || status.Error != nil) {
+					t.Fatal("canceled dial overwrote the last successful status")
+				}
+				if tc.name == "no-alternative" && status.Error == nil {
+					t.Fatal("policy rejection was not recorded")
+				}
+				if checks != tc.checks || releases != tc.releases {
+					t.Fatalf("checks=%d releases=%d", checks, releases)
+				}
+				if ok != (tc.want != -1) || ok && got.connType != tc.want {
+					t.Fatalf("winner=%v ok=%v, want %v", got.connType, ok, tc.want)
+				}
+				if ok && got.connType == kind {
+					return
+				}
+				// No Hello or other data may escape on a rejected transport.
+				_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+				if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+					t.Fatalf("rejected transport: n=%d err=%v", n, err)
 				}
 			})
 		})

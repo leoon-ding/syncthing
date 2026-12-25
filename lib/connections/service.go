@@ -178,6 +178,11 @@ type Options struct {
 	// BeforeDial reserves an attempt. The returned release is called after the
 	// dial and identity check finish, including every failure path.
 	BeforeDial func(context.Context, protocol.DeviceID, string, bool) (context.Context, func(), error)
+	// AllowTCPPath checks an outbound TCP dial after TLS identity verification,
+	// before it can win or exchange Hello. A nil hook preserves dial selection.
+	// Calls may be concurrent and must not reserve resources. Filter known
+	// transport types in BeforeDial and recheck both directions in AdmitPath.
+	AllowTCPPath func(protocol.DeviceID, ConnectionPath) bool
 	// Admit registers authenticated connection work before it becomes visible
 	// to the model. Its context cancels the connection; release follows Closed.
 	Admit func(context.Context, protocol.DeviceID, *x509.Certificate, bool) (context.Context, func(), error)
@@ -1551,9 +1556,19 @@ func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (res
 	if err := s.validateIdentity(conn, target.deviceID); err != nil {
 		return internalConn{}, err
 	}
+	// Only TCP can switch between proxy and direct during a dial. Rejecting
+	// a private relay here would look like a failed Hello to the listener.
+	allow := s.options.AllowTCPPath
+	denied := allow != nil && conn.connType == connTypeTCPClient && ctx.Err() == nil && !allow(target.deviceID, conn.path())
+	// Cancellation during the check must not overwrite the last dial status.
 	if err := ctx.Err(); err != nil {
 		conn.Close()
 		return internalConn{}, err
+	}
+	if denied {
+		stage = "admission"
+		conn.Close()
+		return internalConn{}, errors.New("TCP dial path rejected by policy")
 	}
 	return conn, nil
 }

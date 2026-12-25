@@ -389,48 +389,12 @@ func (c *rawConnection) lockIndex(ctx context.Context) error {
 
 // Index writes the list of file information to the connected peer device
 func (c *rawConnection) Index(ctx context.Context, idx *Index) error {
-	select {
-	case <-c.closed:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	if c.revoked.closed() {
-		return context.Canceled
-	}
-	if c.folderAdmit != nil {
-		scope, release, err := c.folderAdmit(ctx, idx.Folder)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return c.sendIndex(scope, idx.Folder, idx.toWire())
-	}
-	return c.sendIndex(ctx, idx.Folder, idx.toWire())
+	return c.sendIndex(ctx, idx.Folder, func() proto.Message { return idx.toWire() })
 }
 
 // IndexUpdate writes the list of file information to the connected peer device as an update
 func (c *rawConnection) IndexUpdate(ctx context.Context, idxUp *IndexUpdate) error {
-	select {
-	case <-c.closed:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	if c.revoked.closed() {
-		return context.Canceled
-	}
-	if c.folderAdmit != nil {
-		scope, release, err := c.folderAdmit(ctx, idxUp.Folder)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return c.sendIndex(scope, idxUp.Folder, idxUp.toWire())
-	}
-	return c.sendIndex(ctx, idxUp.Folder, idxUp.toWire())
+	return c.sendIndex(ctx, idxUp.Folder, func() proto.Message { return idxUp.toWire() })
 }
 
 var errIndexAnnouncementPending = errors.New("index awaits folder announcement")
@@ -438,16 +402,36 @@ var errIndexAnnouncementPending = errors.New("index awaits folder announcement")
 // sendIndex retains an admission until the writer actually finishes.
 // A canceled queued message is retryable; a fully written message stays successful
 // even if admission was revoked during the write. This is not a remote ACK.
-func (c *rawConnection) sendIndex(scope context.Context, folder string, msg proto.Message) error {
-	// Only connections without either admission retain the asynchronous handoff.
+func (c *rawConnection) sendIndex(scope context.Context, folder string, toWire func() proto.Message) error {
+	select {
+	case <-c.closed:
+		return ErrClosed
+	case <-scope.Done():
+		return scope.Err()
+	default:
+	}
+	if c.revoked.closed() {
+		return context.Canceled
+	}
 	if c.folderAdmit == nil && c.revoked == (payloadFence{}) {
+		// Legacy senders retain only the original batch while waiting and
+		// complete at handoff, without waiting for the writer.
 		if err := c.lockIndex(scope); err != nil {
 			return err
 		}
 		defer func() { <-c.idxGate }()
-		c.send(scope, msg, nil)
+		c.send(scope, toWire(), nil)
 		return nil
 	}
+	if c.folderAdmit != nil {
+		admitted, release, err := c.folderAdmit(scope, folder)
+		if err != nil {
+			return err
+		}
+		defer release()
+		scope = admitted
+	}
+	msg := toWire()
 	for {
 		if c.folderAdmit != nil {
 			if err := c.waitFolderAnnouncement(scope, folder); err != nil {
