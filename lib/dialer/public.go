@@ -75,6 +75,7 @@ type directTCP struct{ *net.TCPConn }
 
 type targetDialer struct {
 	net.Dialer
+
 	target string
 }
 
