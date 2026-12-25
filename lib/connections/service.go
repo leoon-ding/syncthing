@@ -151,6 +151,7 @@ type Options struct {
 	PrivateRelayDemand func(context.Context)
 	// PrivateAdmit pins the listener for an authenticated BEP. Activation is
 	// reported after model attachment; release follows the connection's Closed.
+	// Its scope must derive from the supplied context, including path admission.
 	PrivateAdmit func(context.Context, protocol.DeviceID, string) (context.Context, func(), func(), error)
 	// SingleWANConnection reserves the embedding run's second per-peer slot for
 	// path upgrades. LAN connections and hosts without this hook keep the
@@ -177,9 +178,20 @@ type Options struct {
 	// BeforeDial reserves an attempt. The returned release is called after the
 	// dial and identity check finish, including every failure path.
 	BeforeDial func(context.Context, protocol.DeviceID, string, bool) (context.Context, func(), error)
+	// AllowTCPPath checks an outbound TCP dial after TLS identity verification,
+	// before it can win or exchange Hello. A nil hook preserves dial selection.
+	// Calls may be concurrent and must not reserve resources. Filter known
+	// transport types in BeforeDial and recheck both directions in AdmitPath.
+	AllowTCPPath func(protocol.DeviceID, ConnectionPath) bool
 	// Admit registers authenticated connection work before it becomes visible
 	// to the model. Its context cancels the connection; release follows Closed.
 	Admit func(context.Context, protocol.DeviceID, *x509.Certificate, bool) (context.Context, func(), error)
+	// AdmitPath runs for all authenticated paths, including LAN, after Admit
+	// and before private relay activation or model attachment. The returned
+	// context must derive from the supplied scope. Cancel it to revoke this
+	// connection's payload admission and close it. Release follows rejection
+	// or Closed. A nil hook preserves the existing standalone behavior.
+	AdmitPath func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error)
 }
 
 type Service interface {
@@ -379,16 +391,23 @@ func (s *service) handleConns(ctx context.Context) error {
 	}
 }
 
-func closeOnAdmissionCancellation(ctx context.Context, c internalConn, owner protocol.Connection) func() bool {
-	return context.AfterFunc(ctx, func() {
-		if c.privateRelay != "" {
-			// A revoked assignment must interrupt blocked transport I/O before
-			// graceful BEP close. Otherwise its old slot can reject the healthy
-			// replacement while Close waits for the failed path's write timeout.
+func (owner trackedConnection) closeOnAdmissionCancellation(ctx, path context.Context, c internalConn) func() {
+	interrupt := func() {
+		if owner.pathDone != nil || c.privateRelay != "" {
+			// Interrupt blocked I/O so a revoked path cannot hold its upgrade slot.
 			_ = c.SetDeadline(time.Now())
 		}
 		owner.Close(context.Canceled)
-	})
+	}
+	if owner.pathDone != nil && owner.pathDone != owner.admissionDone {
+		// A private relay must not replace the original path lifetime.
+		once := sync.OnceFunc(interrupt)
+		stopPath := context.AfterFunc(path, once)
+		stopRelay := context.AfterFunc(ctx, once)
+		return func() { stopPath(); stopRelay() }
+	}
+	stop := context.AfterFunc(ctx, interrupt)
+	return func() { stop() }
 }
 
 func (s *service) helloForDevice(remoteID protocol.DeviceID) protocol.Hello {
@@ -534,11 +553,15 @@ func (s *service) handleHellos(ctx context.Context) error {
 		}
 		admissionCtx := ctx
 		release := func() {}
+		addRelease := func(done func()) {
+			if done != nil {
+				prior := release
+				release = func() { done(); prior() }
+			}
+		}
 		if s.options.Admit != nil {
 			scope, done, err := s.options.Admit(ctx, remoteID, remoteCert, c.IsLocal())
-			if done != nil {
-				release = done
-			}
+			addRelease(done)
 			if err != nil || scope == nil {
 				c.Close()
 				release()
@@ -546,16 +569,21 @@ func (s *service) handleHellos(ctx context.Context) error {
 			}
 			admissionCtx = scope
 		}
+		if s.options.AdmitPath != nil {
+			scope, done, err := s.options.AdmitPath(admissionCtx, remoteID, c.path())
+			addRelease(done)
+			if err != nil || scope == nil || scope.Err() != nil {
+				c.Close()
+				release()
+				continue
+			}
+			admissionCtx = scope
+		}
+		pathCtx := admissionCtx
 		activated := func() {}
 		if c.privateRelay != "" && s.options.PrivateAdmit != nil {
 			scope, ready, done, err := s.options.PrivateAdmit(admissionCtx, remoteID, c.privateRelay)
-			prior := release
-			release = func() {
-				if done != nil {
-					done()
-				}
-				prior()
-			}
+			addRelease(done)
 			if err != nil || scope == nil {
 				c.Close()
 				release()
@@ -566,7 +594,11 @@ func (s *service) handleHellos(ctx context.Context) error {
 				activated = ready
 			}
 		}
-		if admissionCtx.Err() != nil {
+		tracked := trackedConnection{admissionDone: admissionCtx.Done()}
+		if s.options.AdmitPath != nil {
+			tracked.pathDone = pathCtx.Done()
+		}
+		if tracked.revoked() {
 			c.Close()
 			release()
 			continue
@@ -588,18 +620,25 @@ func (s *service) handleHellos(ctx context.Context) error {
 				return s.options.FolderAnnouncementAdmit(ctx, remoteID, folder, paused)
 			}
 		}
-		protoConn := protocol.NewConnectionWithAnnouncement(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, announce, folderAdmit)
-		stopAdmission := closeOnAdmissionCancellation(admissionCtx, c, protoConn)
+		admission := protocol.ConnectionAdmission{Announcement: announce, Folder: folderAdmit}
+		if s.options.AdmitPath != nil {
+			admission.Revoked = tracked.pathDone
+			if tracked.pathDone != tracked.admissionDone {
+				admission.RelayRevoked = tracked.admissionDone
+			}
+		}
+		protoConn := protocol.NewConnectionWithAdmission(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, admission)
+		tracked.Connection = protoConn
+		threshold := s.cfg.Options().ConnectionPriorityUpgradeThreshold
 		s.admissionMu.Lock()
-		if s.quiescing {
-			s.admissionMu.Unlock()
-			stopAdmission()
+		added := !s.quiescing && s.accountAddedConnection(tracked, hello, threshold)
+		s.admissionMu.Unlock()
+		if !added {
 			c.Close()
 			release()
 			continue
 		}
-		s.accountAddedConnection(protoConn, hello, s.cfg.Options().ConnectionPriorityUpgradeThreshold)
-		s.admissionMu.Unlock()
+		stopAdmission := tracked.closeOnAdmissionCancellation(admissionCtx, pathCtx, c)
 		go func() {
 			<-protoConn.Closed()
 			stopAdmission()
@@ -1521,9 +1560,19 @@ func (s *service) dialWithAdmission(ctx context.Context, target dialTarget) (res
 	if err := s.validateIdentity(conn, target.deviceID); err != nil {
 		return internalConn{}, err
 	}
+	// Only TCP can switch between proxy and direct during a dial. Rejecting
+	// a private relay here would look like a failed Hello to the listener.
+	allow := s.options.AllowTCPPath
+	denied := allow != nil && conn.connType == connTypeTCPClient && ctx.Err() == nil && !allow(target.deviceID, conn.path())
+	// Cancellation during the check must not overwrite the last dial status.
 	if err := ctx.Err(); err != nil {
 		conn.Close()
 		return internalConn{}, err
+	}
+	if denied {
+		stage = "admission"
+		conn.Close()
+		return internalConn{}, errors.New("TCP dial path rejected by policy")
 	}
 	return conn, nil
 }
@@ -1772,27 +1821,29 @@ func (s *service) runWANLimit(ctx context.Context, ticks <-chan time.Time) error
 			present := make(map[string]struct{})
 			var retire []protocol.Connection
 			for _, group := range s.connections {
-				var best protocol.Connection
-				for _, conn := range group {
+				start := len(retire)
+				var best *trackedConnection
+				for i := range group {
+					conn := &group[i]
 					id := conn.ConnectionID()
 					present[id] = struct{}{}
-					if _, pending := closing[id]; pending || conn.IsLocal() {
+					if _, pending := closing[id]; pending || conn.IsLocal() || !conn.usable(true) {
 						continue
-					}
-					select {
-					case <-conn.Closed():
-						continue
-					default:
 					}
 					switch {
 					case best == nil:
 						best = conn
 					case conn.Priority() < best.Priority() || conn.Priority() == best.Priority() && id < best.ConnectionID():
-						retire = append(retire, best)
+						retire = append(retire, best.Connection)
 						best = conn
 					default:
-						retire = append(retire, conn)
+						retire = append(retire, conn.Connection)
 					}
+				}
+				// Revocation does not take connectionsMut. If the winner was
+				// lost during selection, keep its alternatives until the next tick.
+				if best != nil && !best.usable(true) {
+					retire = retire[:start]
 				}
 			}
 			for id := range closing {
@@ -1825,19 +1876,14 @@ func (s *service) singleWANConnection() bool {
 
 // admissionConnections separates usable paths from resources still awaiting
 // release. Never remove tracker entries or refund embedding quotas here.
-// Preserve legacy host accounting when the native WAN policy is inactive.
 // The caller samples singleWAN once for the snapshot and its admission decision.
 func (s *service) admissionConnections(id protocol.DeviceID, singleWAN bool) (count, worst, wanCount, wanWorst int) {
 	s.connectionsMut.Lock()
 	defer s.connectionsMut.Unlock()
 	worst, wanWorst = math.MinInt, math.MinInt
 	for _, conn := range s.connections[id] {
-		if singleWAN {
-			select {
-			case <-conn.Closed():
-				continue
-			default:
-			}
+		if !conn.usable(singleWAN) {
+			continue
 		}
 		count++
 		worst = max(worst, conn.Priority())
@@ -1900,21 +1946,57 @@ func (s *service) negotiatedConnectionsToDevice(deviceID protocol.DeviceID) int 
 	}
 }
 
+// Keep the admission signals with the charged resource until its owner
+// releases it. A private relay can have a lifetime separate from its path.
+type trackedConnection struct {
+	protocol.Connection
+
+	admissionDone, pathDone <-chan struct{}
+}
+
+func (c trackedConnection) revoked() bool {
+	select {
+	case <-c.admissionDone:
+	case <-c.pathDone:
+	default:
+		return false
+	}
+	return true
+}
+
+func (c trackedConnection) usable(singleWAN bool) bool {
+	// Preserve legacy accounting for closed but unreleased connections
+	// outside single-WAN mode. Revocation applies in either mode.
+	if singleWAN {
+		select {
+		case <-c.Closed():
+			return false
+		default:
+		}
+	}
+	return !c.revoked()
+}
+
 // The deviceConnectionTracker keeps track of how many devices we are
 // connected to and how many connections we have to each device. It also
 // tracks how many connections they are willing to use.
 type deviceConnectionTracker struct {
 	connectionsMut  sync.Mutex
-	connections     map[protocol.DeviceID][]protocol.Connection // current connections
-	wantConnections map[protocol.DeviceID]int                   // number of connections they want
+	connections     map[protocol.DeviceID][]trackedConnection // current connections
+	wantConnections map[protocol.DeviceID]int                 // number of connections they want
 }
 
-func (c *deviceConnectionTracker) accountAddedConnection(conn protocol.Connection, h protocol.Hello, upgradeThreshold int) {
+func (c *deviceConnectionTracker) accountAddedConnection(conn trackedConnection, h protocol.Hello, upgradeThreshold int) bool {
 	c.connectionsMut.Lock()
 	defer c.connectionsMut.Unlock()
+	// Commit the upgrade only after both locks are held. Rejection must
+	// leave the old links, negotiated target and metrics untouched.
+	if conn.revoked() {
+		return false
+	}
 	// Lazily initialize the maps
 	if c.connections == nil {
-		c.connections = make(map[protocol.DeviceID][]protocol.Connection)
+		c.connections = make(map[protocol.DeviceID][]trackedConnection)
 		c.wantConnections = make(map[protocol.DeviceID]int)
 	}
 	// Add the connection to the list of current connections and remember
@@ -1929,6 +2011,7 @@ func (c *deviceConnectionTracker) accountAddedConnection(conn protocol.Connectio
 
 	// Close any connections we no longer want to retain.
 	c.closeWorsePriorityConnectionsLocked(d, conn.Priority()-upgradeThreshold)
+	return true
 }
 
 func (c *deviceConnectionTracker) accountRemovedConnection(conn protocol.Connection) {
@@ -1993,7 +2076,7 @@ func (c *deviceConnectionTracker) worstConnectionPriority(d protocol.DeviceID) i
 // lock held.
 func (c *deviceConnectionTracker) closeWorsePriorityConnectionsLocked(d protocol.DeviceID, cutoff int) {
 	for _, conn := range c.connections[d] {
-		if p := conn.Priority(); p > cutoff {
+		if p := conn.Priority(); p > cutoff && !conn.revoked() {
 			l.Debugf("Closing connection %s to %s with priority %d (cutoff %d)", conn, d.Short(), p, cutoff)
 			go conn.Close(errReplacingConnection)
 		}
@@ -2029,7 +2112,7 @@ func (s *service) Quiesce(ctx context.Context) error {
 		s.networkCancel()
 	}
 	s.connectionsMut.Lock()
-	var conns []protocol.Connection
+	var conns []trackedConnection
 	for _, group := range s.connections {
 		conns = append(conns, group...)
 	}
@@ -2043,7 +2126,7 @@ func (s *service) Quiesce(ctx context.Context) error {
 			defer wg.Done()
 			c.Close(errors.New("native runtime stopping"))
 			<-c.Closed()
-		}(conn)
+		}(conn.Connection)
 	}
 	go func() { wg.Wait(); close(done) }()
 	select {

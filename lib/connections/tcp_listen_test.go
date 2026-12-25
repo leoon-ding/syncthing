@@ -100,6 +100,12 @@ func TestTCPListenerConnectionHandoff(t *testing.T) {
 					t.Fatal("connection not delivered")
 				}
 				defer server.Close()
+				if path := newInternalConn(client, connTypeTCPClient, true, 0).path(); path.Evidence != PathDirect || path.Inbound {
+					t.Fatal("native TCP client", path)
+				}
+				if path := server.path(); path.Evidence != PathDirect || !path.Inbound {
+					t.Fatal("native TCP listener", path)
+				}
 				cancel()
 				select {
 				case err := <-done:

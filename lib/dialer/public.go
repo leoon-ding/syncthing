@@ -27,6 +27,8 @@ func SetTCPOptions(conn net.Conn) error {
 	switch conn := conn.(type) {
 	case dialerConn:
 		return SetTCPOptions(conn.Conn)
+	case directTCP:
+		return SetTCPOptions(conn.TCPConn)
 	case *net.TCPConn:
 		var err error
 		if err = conn.SetLinger(0); err != nil {
@@ -51,6 +53,8 @@ func SetTrafficClass(conn net.Conn, class int) error {
 	switch conn := conn.(type) {
 	case dialerConn:
 		return SetTrafficClass(conn.Conn, class)
+	case directTCP:
+		return SetTrafficClass(conn.TCPConn, class)
 	case *net.TCPConn:
 		e1 := ipv4.NewConn(conn).SetTOS(class)
 		e2 := ipv6.NewConn(conn).SetTrafficClass(class)
@@ -64,31 +68,61 @@ func SetTrafficClass(conn net.Conn, class int) error {
 	}
 }
 
+// The environment selector also invokes its forward dialer for NO_PROXY.
+// Mark only a native socket opened to the original destination, and only
+// trust the mark if the selector returns it without another wrapper.
+type directTCP struct{ *net.TCPConn }
+
+type targetDialer struct {
+	net.Dialer
+
+	target string
+}
+
+func (d *targetDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, addr)
+	if tcp, ok := conn.(*net.TCPConn); ok && addr == d.target {
+		return directTCP{tcp}, nil
+	}
+	return conn, err
+}
+
+// IsDirectTCP recognizes native sockets and direct proxy exceptions without
+// inferring a route from the (possibly substituted) remote address.
+func IsDirectTCP(conn net.Conn) bool {
+	switch c := conn.(type) {
+	case *net.TCPConn:
+		return true
+	case dialerConn:
+		_, direct := c.Conn.(directTCP)
+		return direct
+	default:
+		return false
+	}
+}
+
 func dialContextWithFallback(ctx context.Context, fallback proxy.ContextDialer, network, addr string) (net.Conn, error) {
-	dialer, ok := proxy.FromEnvironment().(proxy.ContextDialer)
+	forward := &targetDialer{target: addr}
+	dialer, ok := proxy.FromEnvironmentUsing(forward).(proxy.ContextDialer)
 	if !ok {
 		return nil, errUnexpectedInterfaceType
 	}
-	if dialer == proxy.Direct {
+	if dialer == forward {
 		conn, err := fallback.DialContext(ctx, network, addr)
 		l.Debugf("Dialing direct result %s %s: %v %v", network, addr, conn, err)
 		return conn, err
 	}
-	if noFallback {
-		conn, err := dialer.DialContext(ctx, network, addr)
-		l.Debugf("Dialing no fallback result %s %s: %v %v", network, addr, conn, err)
-		if err != nil {
-			return nil, err
-		}
-		return dialerConn{conn, newDialerAddr(network, addr)}, nil
-	}
-
 	proxyDialFudgeAddress := func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctx, network, addr)
+		conn, err := dialer.DialContext(ctx, network, address)
 		if err != nil {
 			return nil, err
 		}
-		return dialerConn{conn, newDialerAddr(network, addr)}, err
+		return dialerConn{conn, newDialerAddr(network, address)}, nil
+	}
+	if noFallback {
+		conn, err := proxyDialFudgeAddress(ctx, network, addr)
+		l.Debugf("Dialing no fallback result %s %s: %v %v", network, addr, conn, err)
+		return conn, err
 	}
 
 	return dialTwicePreferFirst(ctx, proxyDialFudgeAddress, fallback.DialContext, "proxy", "fallback", network, addr)

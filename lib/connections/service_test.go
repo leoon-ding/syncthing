@@ -18,8 +18,11 @@ import (
 	relayprotocol "github.com/syncthing/syncthing/lib/relay/protocol"
 	"github.com/syncthing/syncthing/lib/semaphore"
 	"github.com/syncthing/syncthing/lib/stats"
+	"io"
 	"net"
 	"net/url"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,6 +94,14 @@ func TestDialAdmissionFailureAndRelease(t *testing.T) {
 	}
 }
 
+func testTrackedConnections(conns ...protocol.Connection) []trackedConnection {
+	group := make([]trackedConnection, len(conns))
+	for i, conn := range conns {
+		group[i].Connection = conn
+	}
+	return group
+}
+
 type heldNativeClose struct {
 	protocol.Connection
 	started chan struct{}
@@ -103,7 +114,7 @@ func (c *heldNativeClose) Closed() <-chan struct{} { return c.done }
 func TestNativeQuiesceRetainsIncompleteCloseAndSealsDial(t *testing.T) {
 	conn := &heldNativeClose{started: make(chan struct{}), done: make(chan struct{})}
 	s := &service{}
-	s.connections = map[protocol.DeviceID][]protocol.Connection{protocol.EmptyDeviceID: {conn}}
+	s.connections = map[protocol.DeviceID][]trackedConnection{protocol.EmptyDeviceID: testTrackedConnections(conn)}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := s.Quiesce(ctx); !errors.Is(err, context.Canceled) {
@@ -162,7 +173,7 @@ func TestNativeWANConnectionTargetAndHandoff(t *testing.T) {
 	cfg := config.New(protocol.LocalDeviceID)
 	cfg.Devices = append(cfg.Devices, config.DeviceConfiguration{DeviceID: id, RawNumConnections: 3})
 	s := &service{cfg: config.Wrap("", cfg, protocol.LocalDeviceID, events.NoopLogger)}
-	s.connections = map[protocol.DeviceID][]protocol.Connection{id: {nativePolicyConnection{priority: 50}}}
+	s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(nativePolicyConnection{priority: 50})}
 	s.wantConnections = map[protocol.DeviceID]int{id: 3}
 	if got := s.desiredConnectionsToDevice(id, s.singleWANConnection()); got != 3 {
 		t.Fatal("legacy target", got)
@@ -181,11 +192,11 @@ func TestNativeWANConnectionTargetAndHandoff(t *testing.T) {
 	if err := s.connectionCheckEarly(id, internalConn{priority: 30}); err != nil {
 		t.Fatal("upgrade rejected", err)
 	}
-	s.connections[id] = []protocol.Connection{nativePolicyConnection{priority: 30}}
+	s.connections[id] = testTrackedConnections(nativePolicyConnection{priority: 30})
 	if err := s.connectionCheckEarly(id, internalConn{priority: 30}); !errors.Is(err, errDeviceAlreadyConnected) {
 		t.Fatal("stale concurrent Hello accepted", err)
 	}
-	s.connections[id] = []protocol.Connection{nativePolicyConnection{local: true, priority: 10}}
+	s.connections[id] = testTrackedConnections(nativePolicyConnection{local: true, priority: 10})
 	if got := s.desiredConnectionsToDevice(id, s.singleWANConnection()); got != 3 {
 		t.Fatal("LAN target changed", got)
 	}
@@ -256,7 +267,7 @@ func TestNativeWANLimitExcludesLANConnections(t *testing.T) {
 		{"total cap preserved", []protocol.Connection{nativePolicyConnection{local: true, priority: 50}, nativePolicyConnection{local: true, priority: 50}, nativePolicyConnection{local: true, priority: 50}}, 50, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.connections = map[protocol.DeviceID][]protocol.Connection{id: tc.conns}
+			s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(tc.conns...)}
 			err := s.connectionCheckEarly(id, internalConn{priority: tc.priority})
 			if errors.Is(err, errDeviceAlreadyConnected) != tc.reject {
 				t.Fatalf("admission: %v", err)
@@ -278,7 +289,7 @@ func TestWANHelloPreservesPeerMixedConnectionBudget(t *testing.T) {
 		peer := &service{cfg: sender.cfg}
 		peer.options.SingleWANConnection = func() bool { return limited }
 		peer.wantConnections = map[protocol.DeviceID]int{id: sender.helloForDevice(id).NumConnections}
-		peer.connections = map[protocol.DeviceID][]protocol.Connection{id: {nativePolicyConnection{priority: 50}, nativePolicyConnection{local: true, priority: 10}}}
+		peer.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(nativePolicyConnection{priority: 50}, nativePolicyConnection{local: true, priority: 10})}
 		if got := peer.negotiatedConnectionsToDevice(id); got != 3 {
 			t.Fatalf("peer policy=%v total=%d", limited, got)
 		}
@@ -319,7 +330,7 @@ func TestWANLimitActivationAndDrain(t *testing.T) {
 				group = append(group, lan, lan2)
 			}
 			s := &service{}
-			s.connections = map[protocol.DeviceID][]protocol.Connection{id: group}
+			s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(group...)}
 			var active atomic.Bool
 			s.options.SingleWANConnection = active.Load
 			ctx, cancel := context.WithCancel(context.Background())
@@ -364,7 +375,7 @@ func TestWANLimitActivationAndDrain(t *testing.T) {
 			late := makeConn("late", 50, false)
 			defer close(late.done)
 			s.connectionsMut.Lock()
-			s.connections[id] = append(s.connections[id], late)
+			s.connections[id] = append(s.connections[id], trackedConnection{Connection: late})
 			s.connectionsMut.Unlock()
 			tick()
 			select {
@@ -420,7 +431,7 @@ func TestWANLimitRetainsLiveAlternativeDuringClosedLinkRelease(t *testing.T) {
 	// dead connection remains in the tracker exactly as in handleHellos.
 	close(dead.done)
 	s := &service{}
-	s.connections = map[protocol.DeviceID][]protocol.Connection{id: {dead, live}}
+	s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(dead, live)}
 	s.options.SingleWANConnection = func() bool { return true }
 	ctx, cancel := context.WithCancel(context.Background())
 	ticks := make(chan time.Time)
@@ -437,7 +448,7 @@ func TestWANLimitRetainsLiveAlternativeDuringClosedLinkRelease(t *testing.T) {
 	// The live alternative must survive both the delayed release and its
 	// eventual tracker removal, without requesting another close of dead.
 	s.connectionsMut.Lock()
-	s.connections[id] = []protocol.Connection{live}
+	s.connections[id] = testTrackedConnections(live)
 	s.connectionsMut.Unlock()
 	select {
 	case ticks <- time.Now():
@@ -459,6 +470,48 @@ func TestWANLimitRetainsLiveAlternativeDuringClosedLinkRelease(t *testing.T) {
 		default:
 		}
 	}
+}
+
+type revokeOnPriority struct {
+	*wanLimitTestConnection
+
+	revoke context.CancelFunc
+}
+
+func (c revokeOnPriority) Priority() int {
+	c.revoke()
+	return c.priority
+}
+
+func TestWANLimitRevocationDuringSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		scope, cancel := context.WithCancel(ctx)
+		defer cancel()
+		a := &wanLimitTestConnection{id: "first", priority: 30, started: make(chan struct{}), done: make(chan struct{})}
+		b := &wanLimitTestConnection{id: "second", priority: 40, started: make(chan struct{}), done: make(chan struct{})}
+		defer close(a.done)
+		defer close(b.done)
+		// Both links were usable when visited. Comparing them revokes the
+		// preferred one before the decision to retire its alternative.
+		s := &service{}
+		s.options.SingleWANConnection = func() bool { return true }
+		s.connections = map[protocol.DeviceID][]trackedConnection{protocol.EmptyDeviceID: {
+			{Connection: a, admissionDone: scope.Done()},
+			{Connection: revokeOnPriority{b, cancel}},
+		}}
+		go s.runWANLimit(ctx, make(chan time.Time))
+		synctest.Wait()
+		if scope.Err() == nil {
+			t.Fatal("did not compare both connections")
+		}
+		select {
+		case <-b.started:
+			t.Error("retired alternative after the winner was revoked")
+		default:
+		}
+	})
 }
 
 func TestClosedWANAdmissionAndCapacity(t *testing.T) {
@@ -491,7 +544,7 @@ func TestClosedWANAdmissionAndCapacity(t *testing.T) {
 			for i := 0; i < tc.wan; i++ {
 				group = append(group, nativePolicyConnection{priority: 50})
 			}
-			s.connections = map[protocol.DeviceID][]protocol.Connection{id: group}
+			s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(group...)}
 			// The release callback is blocked: keep the closed connection in
 			// the resource tracker throughout repeated admission snapshots.
 			for i := 0; i < 2; i++ {
@@ -514,7 +567,7 @@ func TestClosedWANAdmissionAndCapacity(t *testing.T) {
 			if !tc.reject {
 				// A successful replacement must immediately occupy the live WAN
 				// slot, even though the old resource is still charged.
-				s.connections[id] = append(s.connections[id], nativePolicyConnection{priority: 50})
+				s.connections[id] = append(s.connections[id], trackedConnection{Connection: nativePolicyConnection{priority: 50}})
 				if err := s.connectionCheckEarly(id, internalConn{priority: 50}); !errors.Is(err, errDeviceAlreadyConnected) {
 					t.Fatalf("second replacement accepted: %v", err)
 				}
@@ -536,7 +589,7 @@ func TestWANPolicySampledOnceDuringAdmission(t *testing.T) {
 			s.wantConnections = map[protocol.DeviceID]int{id: 3}
 			dead := &wanLimitTestConnection{id: "dead", priority: 50, done: make(chan struct{}), started: make(chan struct{})}
 			close(dead.done)
-			s.connections = map[protocol.DeviceID][]protocol.Connection{id: {dead}}
+			s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(dead)}
 			policy, reads := initial, 0
 			s.options.SingleWANConnection = func() bool {
 				reads++
@@ -568,7 +621,7 @@ func TestWANPolicySnapshotControlsConnectionTarget(t *testing.T) {
 	s.wantConnections = map[protocol.DeviceID]int{id: 3}
 	dead := &wanLimitTestConnection{id: "dead", priority: 50, done: make(chan struct{}), started: make(chan struct{})}
 	close(dead.done)
-	s.connections = map[protocol.DeviceID][]protocol.Connection{id: {dead}}
+	s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(dead)}
 	for _, initial := range []bool{false, true} {
 		reads := 0
 		policy := initial
@@ -1145,7 +1198,8 @@ func TestCanceledManagedAdmissionInterruptsBlockedTransport(t *testing.T) {
 					conn.privateRelay = "relay://fixture"
 				}
 				owner := &admissionCloseOwner{writeDone: writeDone, closed: make(chan struct{})}
-				stop := closeOnAdmissionCancellation(ctx, conn, owner)
+				tracked := trackedConnection{Connection: owner, admissionDone: ctx.Done()}
+				stop := tracked.closeOnAdmissionCancellation(ctx, ctx, conn)
 				defer stop()
 				cancel()
 				synctest.Wait()
@@ -1161,6 +1215,509 @@ func TestCanceledManagedAdmissionInterruptsBlockedTransport(t *testing.T) {
 				left.Close()
 				synctest.Wait()
 				<-owner.closed
+			})
+		})
+	}
+}
+
+type pathTestModel struct {
+	Model
+	added chan protocol.Connection
+}
+
+func (m pathTestModel) OnHello(protocol.DeviceID, net.Addr, protocol.Hello) error { return nil }
+func (m pathTestModel) AddConnection(c protocol.Connection, _ protocol.Hello)     { m.added <- c }
+func (m pathTestModel) Closed(protocol.Connection, error)                         {}
+
+// Delay the asynchronous transport interruption to exercise the interval
+// between path revocation and Close.
+type heldDeadlinePipe struct {
+	admissionPipe
+	resume <-chan struct{}
+}
+
+func (p heldDeadlinePipe) SetDeadline(t time.Time) error {
+	if !t.IsZero() { // Hello clears the handshake deadline.
+		<-p.resume
+	}
+	return p.Conn.SetDeadline(t)
+}
+
+func newPathTestService(t *testing.T, id protocol.DeviceID) (*service, pathTestModel) {
+	t.Helper()
+	cfg := config.New(protocol.LocalDeviceID)
+	cfg.Devices = append(cfg.Devices, config.DeviceConfiguration{DeviceID: id})
+	wrapped := config.Wrap("", cfg, protocol.LocalDeviceID, events.NoopLogger)
+	model := pathTestModel{added: make(chan protocol.Connection, 1)}
+	s := &service{cfg: wrapped, model: model, hellos: make(chan *connWithHello),
+		limiter: newLimiter(protocol.LocalDeviceID, wrapped), dialNowDevices: make(map[protocol.DeviceID]struct{})}
+	t.Cleanup(func() { wrapped.Unsubscribe(s.limiter) })
+	return s, model
+}
+
+func pathTestHello(t *testing.T, id protocol.DeviceID, name string, priority int) *connWithHello {
+	t.Helper()
+	left, right := net.Pipe()
+	t.Cleanup(func() { left.Close(); right.Close() })
+	c := newInternalConn(admissionPipe{left}, connTypeQUICServer, false, priority)
+	c.connectionID = name
+	return &connWithHello{c: c, remoteID: id, remoteCert: &x509.Certificate{}, hello: protocol.Hello{NumConnections: 3}}
+}
+
+type heldUpgradeOptions struct {
+	config.Wrapper
+
+	entered, resume chan struct{}
+}
+
+func (w heldUpgradeOptions) Options() config.OptionsConfiguration {
+	close(w.entered)
+	<-w.resume
+	return w.Wrapper.Options()
+}
+
+func TestPathAdmissionUpgrade(t *testing.T) {
+	for _, mode := range []string{"valid", "options", "tracker", "private", "quiesce"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("upgrade"))
+				s, model := newPathTestService(t, id)
+				var revoke, revokePrivate context.CancelFunc
+				var released [2]int
+				var activated, privateReleased int
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+					scope, cancel := context.WithCancel(parent)
+					i := 0
+					if revoke != nil {
+						i = 1
+					}
+					revoke = cancel
+					return scope, func() { released[i]++; cancel() }, nil
+				}
+				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+					scope, cancel := context.WithCancel(parent)
+					revokePrivate = cancel
+					return scope, func() { activated++ }, func() { privateReleased++; cancel() }, nil
+				}
+				go s.handleHellos(ctx)
+				s.hellos <- pathTestHello(t, id, "old", 50)
+				old := <-model.added
+				next := pathTestHello(t, id, "new", 30)
+				next.hello.NumConnections = 1
+				if mode == "private" {
+					next.c.connType, next.c.privateRelay = connTypeRelayClient, "relay://test"
+				}
+				if err := s.connectionCheckEarly(id, next.c); err != nil {
+					t.Fatal(err)
+				}
+				gate := heldUpgradeOptions{s.cfg, make(chan struct{}), make(chan struct{})}
+				s.cfg = gate
+				s.hellos <- next
+				<-gate.entered
+				switch mode {
+				case "options":
+					revoke()
+				case "private":
+					revokePrivate()
+				case "tracker":
+					s.connectionsMut.Lock()
+					close(gate.resume)
+					// The only contender for admissionMu is the attaching Hello.
+					// Hold the tracker until that Hello owns admissionMu.
+					for s.admissionMu.TryLock() {
+						s.admissionMu.Unlock()
+						runtime.Gosched()
+					}
+					revoke()
+					s.connectionsMut.Unlock()
+				case "quiesce":
+					if !s.admissionMu.TryLock() {
+						t.Error("configuration read blocks Quiesce")
+					} else {
+						s.admissionMu.Unlock()
+						if err := s.Quiesce(ctx); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				if mode != "tracker" {
+					close(gate.resume)
+				}
+				synctest.Wait()
+				tracked, want := s.numConnectionsForDevice(id), s.wantConnectionsForDevice(id)
+				switch mode {
+				case "valid":
+					if len(model.added) != 1 || tracked != 1 || want != 1 || released != [2]int{1, 0} {
+						t.Error("valid upgrade lost")
+					}
+				case "quiesce":
+					if len(model.added) != 0 || tracked != 0 || released != [2]int{1, 1} {
+						t.Error("attachment escaped Quiesce")
+					}
+				default:
+					select {
+					case <-old.Closed():
+						t.Error("revoked upgrade closed the healthy connection")
+					default:
+					}
+					if len(model.added) != 0 || tracked != 1 || want != 3 || released != [2]int{0, 1} {
+						t.Errorf("added=%d tracked=%d want=%d releases=%v", len(model.added), tracked, want, released)
+					}
+				}
+				if mode == "private" && (activated != 0 || privateReleased != 1) {
+					t.Error("invalid private activation or release", activated, privateReleased)
+				}
+				stop()
+				synctest.Wait()
+				if released != [2]int{1, 1} || s.numConnectionsForDevice(id) != 0 {
+					t.Fatal("incomplete cleanup", released)
+				}
+			})
+		})
+	}
+}
+
+func TestWANLimitRevokedAdmission(t *testing.T) {
+	for _, mode := range []string{"equal", "better", "private", "private-only", "detached", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("wan-revoke"))
+				s, model := newPathTestService(t, id)
+				active := false
+				s.options.SingleWANConnection = func() bool { return active }
+				var revoke, revokePrivate context.CancelFunc
+				var released []string
+				if mode != "private-only" {
+					s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+						if revoke != nil {
+							return parent, nil, nil
+						}
+						scope, cancel := context.WithCancel(parent)
+						revoke = cancel
+						return scope, func() { released = append(released, "path"); cancel() }, nil
+					}
+				}
+				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+					if mode == "detached" {
+						parent = ctx
+					}
+					scope, cancel := context.WithCancel(parent)
+					revokePrivate = cancel
+					return scope, nil, func() { released = append(released, "private"); cancel() }, nil
+				}
+				go s.handleHellos(ctx)
+				resume := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(resume) })
+				defer unblock()
+				first := pathTestHello(t, id, "a", 40)
+				first.c.tlsConn = heldDeadlinePipe{first.c.tlsConn.(admissionPipe), resume}
+				second := pathTestHello(t, id, "b", 40)
+				wantRelease := "[path]"
+				switch mode {
+				case "private", "private-only", "detached":
+					first.c.connType, first.c.privateRelay = connTypeRelayClient, "relay://test"
+					wantRelease = "[private path]"
+					if mode == "private-only" {
+						wantRelease = "[private]"
+					}
+				case "better":
+					first.c.priority = 30
+				case "replacement":
+					first.hello.NumConnections = 1
+				}
+				s.hellos <- first
+				stale := <-model.added
+				var live protocol.Connection
+				if mode != "replacement" {
+					// Two connections can coexist before the WAN policy activates.
+					s.hellos <- second
+					live = <-model.added
+				}
+				synctest.Wait()
+				if mode == "private" || mode == "private-only" {
+					revokePrivate()
+				} else {
+					revoke()
+				}
+				synctest.Wait()
+				if live == nil {
+					// A revoked path cannot block a replacement, with or without
+					// SingleWANConnection. The old resource is still charged.
+					for _, limited := range []bool{false, true} {
+						active = limited
+						if err := s.connectionCheckEarly(id, second.c); err != nil {
+							t.Fatalf("replacement rejected (single WAN=%v): %v", limited, err)
+						}
+					}
+					s.hellos <- second
+					live = <-model.added
+				}
+				active = true
+				for _, limited := range []bool{false, true} {
+					n, worst, wan, wanWorst := s.admissionConnections(id, limited)
+					if n != 1 || wan != 1 || worst != 40 || wanWorst != 40 {
+						t.Errorf("single WAN=%v: admission snapshot %d %d %d %d", limited, n, worst, wan, wanWorst)
+					}
+				}
+				ticks := make(chan time.Time)
+				go s.runWANLimit(ctx, ticks)
+				synctest.Wait()
+				select {
+				case <-stale.Closed():
+					t.Error("stale connection bypassed close barrier")
+				case <-live.Closed():
+					t.Error("healthy WAN closed in favor of revoked connection")
+				default:
+				}
+				if n := s.numConnectionsForDevice(id); n != 2 || len(released) != 0 {
+					t.Errorf("premature removal: tracked=%d releases=%v", n, released)
+				}
+				unblock()
+				synctest.Wait()
+				if n := s.numConnectionsForDevice(id); n != 1 || fmt.Sprint(released) != wantRelease {
+					t.Errorf("after close: tracked=%d releases=%v", n, released)
+				}
+				if err := s.connectionCheckEarly(id, second.c); !errors.Is(err, errDeviceAlreadyConnected) {
+					t.Errorf("replacement failed to occupy WAN slot: %v", err)
+				}
+				stop()
+				synctest.Wait()
+				if n := s.numConnectionsForDevice(id); n != 0 {
+					t.Errorf("leaked %d connections", n)
+				}
+			})
+		})
+	}
+}
+
+func TestPathAdmission(t *testing.T) {
+	for _, mode := range []string{"deny", "nil", "canceled", "revoked", "before-close", "legacy", "private-deny", "private-path", "private-relay", "private-detached", "private-race"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("path-peer"))
+				s, model := newPathTestService(t, id)
+				left, right := net.Pipe()
+				defer right.Close()
+				c := newInternalConn(admissionPipe{left}, connTypeQUICServer, true, 10)
+				want := ConnectionPath{Transport: "quic", Inbound: true, Evidence: PathNonRelay}
+				if mode == "before-close" {
+					resume := make(chan struct{})
+					defer close(resume)
+					c.tlsConn = heldDeadlinePipe{admissionPipe{left}, resume}
+				}
+				if mode == "deny" || strings.HasPrefix(mode, "private-") {
+					c.connType, c.privateRelay, c.isLocal = connTypeRelayClient, "relay://test", false
+					want = ConnectionPath{Transport: "relay", Evidence: PathRelay}
+				}
+				var releases []string
+				var revoke, revokePrivate context.CancelFunc
+				activated := 0
+				s.options.Admit = func(parent context.Context, _ protocol.DeviceID, _ *x509.Certificate, _ bool) (context.Context, func(), error) {
+					return parent, func() { releases = append(releases, "auth") }, nil
+				}
+				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+					done := func() { releases = append(releases, "private") }
+					if mode == "private-deny" {
+						return nil, nil, done, context.Canceled
+					}
+					if !strings.HasPrefix(mode, "private-") {
+						t.Error("private admission reached after rejection")
+					}
+					if mode == "private-detached" || mode == "private-race" {
+						parent = ctx // Simulate a private hook that loses the path parent.
+					}
+					scope, cancel := context.WithCancel(parent)
+					revokePrivate = cancel
+					if mode == "private-race" {
+						revoke()
+					}
+					return scope, func() { activated++ }, func() { cancel(); done() }, nil
+				}
+				if mode != "legacy" {
+					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, func(), error) {
+						if peer != id || path != want {
+							t.Errorf("got %v %v, want %v %v", peer, path, id, want)
+						}
+						scope, cancel := context.WithCancel(parent)
+						revoke = cancel
+						done := func() { cancel(); releases = append(releases, "path") }
+						switch mode {
+						case "deny":
+							return scope, done, errors.New("path denied")
+						case "nil":
+							return nil, done, nil
+						case "canceled":
+							cancel()
+						}
+						return scope, done, nil
+					}
+				}
+				go s.handleHellos(ctx)
+				s.hellos <- &connWithHello{c: c, remoteID: id, remoteCert: &x509.Certificate{}}
+				synctest.Wait()
+				expected := "[path auth]"
+				switch mode {
+				case "revoked", "before-close", "legacy", "private-path", "private-relay", "private-detached":
+					if len(model.added) != 1 || len(releases) != 0 {
+						t.Fatal("premature rejection or release", releases)
+					}
+					conn := <-model.added
+					if strings.HasPrefix(mode, "private-") {
+						expected = "[private path auth]"
+						if activated != 1 {
+							t.Fatal("activation count", activated)
+						}
+						conn.Start()
+						if mode == "private-relay" {
+							revokePrivate()
+						} else {
+							revoke()
+						}
+					} else if mode == "legacy" {
+						expected = "[auth]"
+						conn.Close(context.Canceled)
+					} else if mode == "before-close" {
+						conn.Start()
+						revoke()
+						go conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+					} else {
+						// Hold the first frame in the transport. Revocation must
+						// free this slot without waiting for a peer read.
+						conn.Start()
+						go conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+						synctest.Wait()
+						revoke()
+					}
+					synctest.Wait()
+					select {
+					case <-conn.Closed():
+					default:
+						t.Fatal("connection remained open")
+					}
+				case "private-deny", "private-race":
+					if activated != 0 {
+						t.Error("activated rejected path")
+					}
+					expected = "[private path auth]"
+				}
+				if len(model.added) != 0 || s.numConnectionsForDevice(id) != 0 || fmt.Sprint(releases) != expected {
+					t.Fatalf("published=%d active=%d released=%v", len(model.added), s.numConnectionsForDevice(id), releases)
+				}
+				if n, err := right.Read(make([]byte, 1)); n != 0 || err == nil {
+					t.Fatal("unexpected payload", n, err)
+				}
+			})
+		})
+	}
+}
+
+func TestDialPathSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		alternative      bool
+		want             connType
+		checks, releases int
+	}{
+		{"alternative", true, connTypeQUICClient, 1, 2},
+		{"no-alternative", false, -1, 1, 1},
+		{"legacy", true, connTypeTCPClient, 0, 1},
+		{"private-relay", false, connTypeRelayClient, 0, 1},
+		{"wrong-peer", false, -1, 0, 1},
+		{"canceled", false, -1, 1, 1},
+		{"canceled-denied", false, -1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s := &service{connectionStatusHandler: newConnectionStatusHandler()}
+				releases, checks := 0, 0
+				s.options.BeforeDial = func(ctx context.Context, _ protocol.DeviceID, _ string, _ bool) (context.Context, func(), error) {
+					return ctx, func() { releases++ }, nil
+				}
+				s.options.PrivateFailure = func(protocol.DeviceID, string) { t.Error("policy rejection reported as relay failure") }
+				if tc.name != "legacy" {
+					s.options.AllowTCPPath = func(peer protocol.DeviceID, path ConnectionPath) bool {
+						checks++
+						if peer != id || path.Inbound || path.Transport != "tcp" {
+							t.Error("unexpected dial path", peer, path)
+						}
+						if tc.name == "canceled" || tc.name == "canceled-denied" {
+							cancel()
+							return tc.name == "canceled"
+						}
+						return path.Evidence == PathDirect
+					}
+					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error) {
+						t.Error("reserved a connection before Hello")
+						return nil, nil, context.Canceled
+					}
+				}
+
+				// A wrapped outgoing TCP connection has no direct path evidence.
+				// The lower-priority QUIC target must stay eligible in this round.
+				target := func(kind connType, scheme string, priority int) (dialTarget, net.Conn) {
+					left, right := net.Pipe()
+					t.Cleanup(func() { left.Close(); right.Close() })
+					d := &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						conn := newInternalConn(admissionIdentityConn{left, cert, func() {}}, kind, kind != connTypeRelayClient, priority)
+						if scheme == "private-relay" {
+							conn.privateRelay = "relay://127.0.0.1:22000"
+						}
+						return conn, nil
+					}}
+					u := &url.URL{Scheme: scheme, Host: "127.0.0.1:22000"}
+					return dialTarget{deviceID: id, uri: u, addr: u.String(), dialer: d, priority: priority}, right
+				}
+				kind, scheme := connTypeTCPClient, "tcp"
+				if tc.name == "private-relay" {
+					// A policy change after BeforeDial must reach final admission.
+					// Closing before Hello would trigger PrivateFailure on the peer.
+					kind, scheme = connTypeRelayClient, "private-relay"
+				}
+				first, peer := target(kind, scheme, 10)
+				if tc.name == "wrong-peer" {
+					first.deviceID = protocol.NewDeviceID([]byte("other"))
+				}
+				targets := []dialTarget{first}
+				if tc.alternative {
+					alt, _ := target(connTypeQUICClient, "quic", 20)
+					targets = append(targets, alt)
+				}
+				s.setConnectionStatus(first.addr, nil)
+				got, ok := s.dialParallel(ctx, id, targets, semaphore.New(2))
+				if ok {
+					defer got.Close()
+				}
+				status, recorded := s.ConnectionStatus()[first.addr]
+				if ctx.Err() != nil && (!recorded || status.Error != nil) {
+					t.Fatal("canceled dial overwrote the last successful status")
+				}
+				if tc.name == "no-alternative" && status.Error == nil {
+					t.Fatal("policy rejection was not recorded")
+				}
+				if checks != tc.checks || releases != tc.releases {
+					t.Fatalf("checks=%d releases=%d", checks, releases)
+				}
+				if ok != (tc.want != -1) || ok && got.connType != tc.want {
+					t.Fatalf("winner=%v ok=%v, want %v", got.connType, ok, tc.want)
+				}
+				if ok && got.connType == kind {
+					return
+				}
+				// No Hello or other data may escape on a rejected transport.
+				_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+				if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+					t.Fatalf("rejected transport: n=%d err=%v", n, err)
+				}
 			})
 		})
 	}

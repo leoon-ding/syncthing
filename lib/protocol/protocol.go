@@ -158,6 +158,7 @@ type ConnectionInfo interface {
 }
 
 type rawConnection struct {
+	revoked           payloadFence
 	folderAdmit       func(context.Context, string) (context.Context, func(), error)
 	announcementAdmit func(context.Context, string, bool) (context.Context, func(), error)
 	ConnectionInfo
@@ -229,21 +230,38 @@ const (
 var CloseTimeout = 10 * time.Second
 
 func NewConnection(deviceID DeviceID, reader io.Reader, writer io.Writer, closer io.Closer, model Model, connInfo ConnectionInfo, compress Compression, keyGen *KeyGenerator, admission ...func(context.Context, string) (context.Context, func(), error)) Connection {
-	return newConnection(deviceID, reader, writer, closer, model, connInfo, compress, keyGen, nil, admission...)
+	var opts ConnectionAdmission
+	if len(admission) > 0 {
+		opts.Folder = admission[0]
+	}
+	return NewConnectionWithAdmission(deviceID, reader, writer, closer, model, connInfo, compress, keyGen, opts)
 }
 
 // NewConnectionWithAnnouncement separates configuration metadata admission from
 // data admission. Both callbacks must retain revocation scopes until send completes.
 func NewConnectionWithAnnouncement(deviceID DeviceID, reader io.Reader, writer io.Writer, closer io.Closer, model Model, connInfo ConnectionInfo, compress Compression, keyGen *KeyGenerator, announce func(context.Context, string, bool) (context.Context, func(), error), admission func(context.Context, string) (context.Context, func(), error)) Connection {
-	return newConnection(deviceID, reader, writer, closer, model, connInfo, compress, keyGen, announce, admission)
+	return NewConnectionWithAdmission(deviceID, reader, writer, closer, model, connInfo, compress, keyGen, ConnectionAdmission{Announcement: announce, Folder: admission})
 }
 
-func newConnection(deviceID DeviceID, reader io.Reader, writer io.Writer, closer io.Closer, model Model, connInfo ConnectionInfo, compress Compression, keyGen *KeyGenerator, announce func(context.Context, string, bool) (context.Context, func(), error), admission ...func(context.Context, string) (context.Context, func(), error)) Connection {
+// ConnectionAdmission combines the optional folder checks with a lifetime
+// fence for the entire connection. Closing Revoked denies new payloads even
+// while transport shutdown is pending. The owner must also close the connection.
+type ConnectionAdmission struct {
+	Revoked <-chan struct{}
+	// A private relay may have an additional, independently revoked lease.
+	RelayRevoked <-chan struct{}
+	Announcement func(context.Context, string, bool) (context.Context, func(), error)
+	Folder       func(context.Context, string) (context.Context, func(), error)
+}
+
+// NewConnectionWithAdmission installs all checks before Start can run.
+func NewConnectionWithAdmission(deviceID DeviceID, reader io.Reader, writer io.Writer, closer io.Closer, model Model, connInfo ConnectionInfo, compress Compression, keyGen *KeyGenerator, admission ConnectionAdmission) Connection {
 	// We create the wrapper for the model first, as it needs to be passed
 	// in at the lowest level in the stack. At the end of construction,
 	// before returning, we add the connection to cwm so that it can be used
 	// by the model.
-	cwm := &connectionWrappingModel{model: model}
+	revoked := payloadFence{path: admission.Revoked, relay: admission.RelayRevoked}
+	cwm := &connectionWrappingModel{model: model, revoked: revoked}
 
 	// Encryption / decryption is first (outermost) before conversion to
 	// native path formats.
@@ -253,10 +271,9 @@ func newConnection(deviceID DeviceID, reader io.Reader, writer io.Writer, closer
 	// We do the wire format conversion first (outermost) so that the
 	// metadata is in wire format when it reaches the encryption step.
 	rc := newRawConnection(deviceID, reader, writer, closer, em, connInfo, compress)
-	if len(admission) > 0 {
-		rc.folderAdmit = admission[0]
-	}
-	rc.announcementAdmit = announce
+	rc.revoked = revoked
+	rc.folderAdmit = admission.Folder
+	rc.announcementAdmit = admission.Announcement
 	ec := newEncryptedConnection(rc, rc, em.folderKeys, keyGen)
 	wc := wireFormatConnection{ec}
 
@@ -372,63 +389,54 @@ func (c *rawConnection) lockIndex(ctx context.Context) error {
 
 // Index writes the list of file information to the connected peer device
 func (c *rawConnection) Index(ctx context.Context, idx *Index) error {
-	select {
-	case <-c.closed:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	if c.folderAdmit != nil {
-		scope, release, err := c.folderAdmit(ctx, idx.Folder)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return c.sendAdmittedIndex(scope, idx.Folder, idx.toWire())
-	}
-	if err := c.lockIndex(ctx); err != nil {
-		return err
-	}
-	defer func() { <-c.idxGate }()
-	c.send(ctx, idx.toWire(), nil)
-	return nil
+	return c.sendIndex(ctx, idx.Folder, func() proto.Message { return idx.toWire() })
 }
 
 // IndexUpdate writes the list of file information to the connected peer device as an update
 func (c *rawConnection) IndexUpdate(ctx context.Context, idxUp *IndexUpdate) error {
-	select {
-	case <-c.closed:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	if c.folderAdmit != nil {
-		scope, release, err := c.folderAdmit(ctx, idxUp.Folder)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return c.sendAdmittedIndex(scope, idxUp.Folder, idxUp.toWire())
-	}
-	if err := c.lockIndex(ctx); err != nil {
-		return err
-	}
-	defer func() { <-c.idxGate }()
-	c.send(ctx, idxUp.toWire(), nil)
-	return nil
+	return c.sendIndex(ctx, idxUp.Folder, func() proto.Message { return idxUp.toWire() })
 }
 
 var errIndexAnnouncementPending = errors.New("index awaits folder announcement")
 
-// sendAdmittedIndex retains the borrow until the writer actually finishes.
+// sendIndex retains an admission until the writer actually finishes.
 // A canceled queued message is retryable; a fully written message stays successful
 // even if admission was revoked during the write. This is not a remote ACK.
-func (c *rawConnection) sendAdmittedIndex(scope context.Context, folder string, msg proto.Message) error {
-	for {
-		if err := c.waitFolderAnnouncement(scope, folder); err != nil {
+func (c *rawConnection) sendIndex(scope context.Context, folder string, toWire func() proto.Message) error {
+	select {
+	case <-c.closed:
+		return ErrClosed
+	case <-scope.Done():
+		return scope.Err()
+	default:
+	}
+	if c.revoked.closed() {
+		return context.Canceled
+	}
+	if c.folderAdmit == nil && c.revoked == (payloadFence{}) {
+		// Legacy senders retain only the original batch while waiting and
+		// complete at handoff, without waiting for the writer.
+		if err := c.lockIndex(scope); err != nil {
 			return err
+		}
+		defer func() { <-c.idxGate }()
+		c.send(scope, toWire(), nil)
+		return nil
+	}
+	if c.folderAdmit != nil {
+		admitted, release, err := c.folderAdmit(scope, folder)
+		if err != nil {
+			return err
+		}
+		defer release()
+		scope = admitted
+	}
+	msg := toWire()
+	for {
+		if c.folderAdmit != nil {
+			if err := c.waitFolderAnnouncement(scope, folder); err != nil {
+				return err
+			}
 		}
 		if err := c.lockIndex(scope); err != nil {
 			if scope.Err() != nil {
@@ -707,6 +715,19 @@ func (c *rawConnection) readerLoop() {
 	}
 }
 
+type payloadFence struct{ path, relay <-chan struct{} }
+
+func (f payloadFence) closed() bool {
+	select {
+	case <-f.path:
+		return true
+	case <-f.relay:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *rawConnection) dispatcherLoop() (err error) {
 	defer close(c.dispatcherLoopStopped)
 	var msg proto.Message
@@ -752,6 +773,9 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			return newProtocolError(err, msgContext)
 		}
 
+		if c.revoked.closed() {
+			return context.Canceled
+		}
 		switch msg := msg.(type) {
 		case *bep.ClusterConfig:
 			err = c.model.ClusterConfig(clusterConfigFromWire(msg))
@@ -952,6 +976,10 @@ func checkFilename(name string) error {
 }
 
 func (c *rawConnection) handleRequest(req *Request) {
+	// The dispatcher may have started this goroutine before revocation.
+	if c.revoked.closed() {
+		return
+	}
 	res, err := c.model.Request(req)
 	if err != nil {
 		resp := &Response{
@@ -982,7 +1010,7 @@ func (c *rawConnection) handleRequest(req *Request) {
 
 func (c *rawConnection) handleResponse(resp *Response) {
 	c.awaitingMut.Lock()
-	if rc := c.awaiting[resp.ID]; rc != nil {
+	if rc := c.awaiting[resp.ID]; rc != nil && !c.revoked.closed() {
 		delete(c.awaiting, resp.ID)
 		rc <- asyncResult{resp.Data, codeToError(resp.Code)}
 		close(rc)
@@ -1180,13 +1208,34 @@ initial:
 	}
 }
 
+// Check after encoding/compression and immediately before handing a complete
+// frame to the writer. A frame already handed off may be in flight.
+func (c *rawConnection) writeFrame(msg proto.Message, frame []byte, uncompressed int) (int, error) {
+	if c.revoked.closed() {
+		switch m := msg.(type) {
+		case *bep.Close:
+			// Revocation may have raced encoding of a diagnostic reason.
+			if m.Reason != "" {
+				return 0, context.Canceled
+			}
+		case *bep.Ping:
+		default:
+			return 0, context.Canceled
+		}
+	}
+	n, err := c.cw.Write(frame)
+	metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
+	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(uncompressed))
+	return n, err
+}
+
 func (c *rawConnection) writeMessage(msg proto.Message) error {
+	// Close errors can include filenames. Keep the original error local.
+	if _, ok := msg.(*bep.Close); ok && c.revoked.closed() {
+		msg = &bep.Close{}
+	}
 	msgContext, _ := messageContext(msg)
 	l.Debugf("Writing %v", msgContext)
-
-	defer func() {
-		metricDeviceSentMessages.WithLabelValues(c.idString).Inc()
-	}()
 
 	size := proto.Size(msg)
 	hdr := &bep.Header{
@@ -1214,8 +1263,6 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 		}
 	}
 
-	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(totSize))
-
 	// Header length
 	binary.BigEndian.PutUint16(buf, uint16(hdrSize))
 	// Header
@@ -1225,7 +1272,7 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(size))
 
-	n, err := c.cw.Write(buf)
+	n, err := c.writeFrame(msg, buf, totSize)
 
 	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message), err=%v", n, hdrSize, size, err)
 	if err != nil {
@@ -1250,8 +1297,6 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 
 	cOverhead := 2 + hdrSize + 4
 
-	metricDeviceSentUncompressedBytes.WithLabelValues(c.idString).Add(float64(cOverhead + len(marshaled)))
-
 	// The compressed size may be at most n-n/32 = .96875*n bytes,
 	// I.e., if we can't save at least 3.125% bandwidth, we forgo compression.
 	// This number is arbitrary but cheap to compute.
@@ -1274,7 +1319,7 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(compressedSize))
 
-	n, err := c.cw.Write(buf[:totSize])
+	n, err := c.writeFrame(msg, buf[:totSize], cOverhead+len(marshaled))
 	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message (%d uncompressed)), err=%v", n, hdrSize, compressedSize, len(marshaled), err)
 	if err != nil {
 		return true, fmt.Errorf("writing message: %w", err)
@@ -1558,24 +1603,39 @@ func messageContext(msg proto.Message) (string, error) {
 // connectionWrappingModel takes the Model interface from the model package,
 // which expects the Connection as the first parameter in all methods, and
 // wraps it to conform to the rawModel interface.
+// Recheck after decoding and decryption, including asynchronously scheduled
+// requests. A revoked connection must still deliver its Closed callback.
 type connectionWrappingModel struct {
-	conn  Connection
-	model Model
+	revoked payloadFence
+	conn    Connection
+	model   Model
 }
 
 func (c *connectionWrappingModel) Index(m *Index) error {
+	if c.revoked.closed() {
+		return context.Canceled
+	}
 	return c.model.Index(c.conn, m)
 }
 
 func (c *connectionWrappingModel) IndexUpdate(idxUp *IndexUpdate) error {
+	if c.revoked.closed() {
+		return context.Canceled
+	}
 	return c.model.IndexUpdate(c.conn, idxUp)
 }
 
 func (c *connectionWrappingModel) Request(req *Request) (RequestResponse, error) {
+	if c.revoked.closed() {
+		return nil, context.Canceled
+	}
 	return c.model.Request(c.conn, req)
 }
 
 func (c *connectionWrappingModel) ClusterConfig(config *ClusterConfig) error {
+	if c.revoked.closed() {
+		return context.Canceled
+	}
 	return c.model.ClusterConfig(c.conn, config)
 }
 
@@ -1584,5 +1644,8 @@ func (c *connectionWrappingModel) Closed(err error) {
 }
 
 func (c *connectionWrappingModel) DownloadProgress(p *DownloadProgress) error {
+	if c.revoked.closed() {
+		return context.Canceled
+	}
 	return c.model.DownloadProgress(c.conn, p)
 }

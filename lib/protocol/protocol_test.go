@@ -1928,3 +1928,323 @@ func TestWriterPriorityKeepsAnnouncementAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestPayloadAdmissionWrite(t *testing.T) {
+	for _, compression := range []Compression{CompressionNever, CompressionAlways} {
+		var out bytes.Buffer
+		revoked := make(chan struct{})
+		c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), &out, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), compression, testKeyGen, ConnectionAdmission{Revoked: revoked}))
+		close(revoked)
+		for _, msg := range []proto.Message{
+			&bep.ClusterConfig{}, &bep.Index{}, &bep.IndexUpdate{}, &bep.Request{}, &bep.Response{Data: make([]byte, 4096)}, &bep.DownloadProgress{},
+		} {
+			if err := c.writeMessage(msg); !errors.Is(err, context.Canceled) || out.Len() != 0 {
+				t.Fatalf("%T compression=%v: %d bytes, %v", msg, compression, out.Len(), err)
+			}
+		}
+		if err := c.writeMessage(&bep.Close{}); err != nil || out.Len() == 0 {
+			t.Fatal("close blocked", err)
+		}
+	}
+}
+
+func TestPayloadAdmissionQueued(t *testing.T) {
+	for _, kind := range []string{"index", "response"} {
+		t.Run(kind, func(t *testing.T) {
+			var out bytes.Buffer
+			revoked := make(chan struct{})
+			released := make(chan struct{})
+			m := newTestModel()
+			m.data = make([]byte, 4096)
+			c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), &out, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionAlways, testKeyGen, ConnectionAdmission{
+				Revoked: revoked,
+				Folder: func(ctx context.Context, _ string) (context.Context, func(), error) {
+					return ctx, func() { close(released) }, nil
+				},
+			}))
+			// Hold the admitted message between the producer and the writer.
+			cc := &ClusterConfig{Folders: []Folder{{ID: "folder"}}}
+			c.recordWrittenAnnouncement(cc)
+			result := make(chan error, 1)
+			lane := c.indexBox
+			if kind == "index" {
+				go func() { result <- c.Index(context.Background(), &Index{Folder: "folder"}) }()
+			} else {
+				lane = c.outbox
+				go func() { c.handleRequest(&Request{Name: "file"}); result <- nil }()
+			}
+			queued := <-lane
+			exited := make(chan struct{})
+			go func() { defer close(exited); c.writerLoop() }()
+			done := make(chan struct{})
+			c.clusterConfigBox <- clusterConfigMessage{config: cc, done: done}
+			<-done
+			before := out.Len()
+			close(revoked)
+			lane <- queued
+			<-exited
+			err := <-result
+			if before == 0 || out.Len() != before || !errors.Is(m.closedErr, context.Canceled) {
+				t.Fatalf("before=%d after=%d close=%v", before, out.Len(), m.closedErr)
+			}
+			if kind == "index" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("index result", err)
+				}
+				select {
+				case <-released:
+				default:
+					t.Fatal("folder admission leaked")
+				}
+			} else if resp, ok := queued.msg.(*bep.Response); !ok || len(resp.Data) != len(m.data) {
+				t.Fatal("missing block response")
+			}
+		})
+	}
+}
+
+func TestPayloadAdmissionReceive(t *testing.T) {
+	for _, tc := range []proto.Message{&bep.ClusterConfig{}, &bep.Index{}, &bep.IndexUpdate{}, &bep.Request{Name: "file"}, &bep.Response{}, &bep.DownloadProgress{}} {
+		t.Run(fmt.Sprintf("%T", tc), func(t *testing.T) {
+			revoked := make(chan struct{})
+			m := newTestModel()
+			calls := 0
+			ready := make(chan struct{})
+			m.ccFn = func(*ClusterConfig) { calls++; close(ready) }
+			m.indexFn = func(string, []FileInfo) { calls++ }
+			c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Revoked: revoked}))
+			c.awaiting[0] = make(chan asyncResult, 1)
+			result := make(chan error, 1)
+			go func() { result <- c.dispatcherLoop() }()
+			want := 0
+			if _, first := tc.(*bep.ClusterConfig); !first {
+				c.inbox <- &bep.ClusterConfig{}
+				<-ready
+				want = 1
+			}
+			close(revoked)
+			c.inbox <- tc
+			if err := <-result; !errors.Is(err, context.Canceled) || calls != want || len(c.awaiting) != 1 {
+				t.Fatalf("calls=%d pending=%d err=%v", calls, len(c.awaiting), err)
+			}
+			// A request may have been dispatched before the signal closed.
+			c.handleRequest(&Request{Name: "late"})
+			if m.name != "" {
+				t.Fatal("late request reached the model")
+			}
+		})
+	}
+}
+
+// Revocation can race decoding or waiting for the outstanding request lock,
+// after the dispatcher has already accepted the frame.
+func TestPayloadAdmissionLateDelivery(t *testing.T) {
+	revoked := make(chan struct{})
+	m := newTestModel()
+	c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Revoked: revoked}))
+	waiting := make(chan asyncResult, 1)
+	c.awaiting[1] = waiting
+	close(revoked)
+	_, requestErr := c.model.Request(&Request{Name: "file"})
+	for _, err := range []error{
+		requestErr,
+		c.model.ClusterConfig(&ClusterConfig{}),
+		c.model.Index(&Index{}),
+		c.model.IndexUpdate(&IndexUpdate{}),
+		c.model.DownloadProgress(&DownloadProgress{}),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("late model delivery: %v", err)
+		}
+	}
+	c.handleResponse(&Response{ID: 1, Data: []byte("block")})
+	if c.awaiting[1] != waiting {
+		t.Fatal("late response delivered")
+	}
+	c.internalClose(context.Canceled)
+	if _, ok := <-waiting; ok || len(c.awaiting) != 0 || !errors.Is(m.closedErr, context.Canceled) {
+		t.Fatal("shutdown failed to release waiter or notify model")
+	}
+}
+
+func TestPayloadAdmissionRelayRevocation(t *testing.T) {
+	path, relay := make(chan struct{}), make(chan struct{})
+	m := newTestModel()
+	c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Revoked: path, RelayRevoked: relay}))
+	close(relay)
+	if err := c.writeMessage(&bep.ClusterConfig{}); !errors.Is(err, context.Canceled) || c.cw.Tot() != 0 {
+		t.Fatal("relay send", err)
+	}
+	if err := c.model.ClusterConfig(&ClusterConfig{}); !errors.Is(err, context.Canceled) {
+		t.Fatal("relay receive", err)
+	}
+}
+
+func TestPayloadAdmissionCloseReason(t *testing.T) {
+	for _, mode := range []string{"invalid-request", "queued", "normal"} {
+		t.Run(mode, func(t *testing.T) {
+			var out bytes.Buffer
+			revoked := make(chan struct{})
+			m := newTestModel()
+			ready := make(chan struct{})
+			m.ccFn = func(*ClusterConfig) { close(ready) }
+			r, w := io.Pipe()
+			defer w.Close()
+			c := getRawConnection(NewConnectionWithAdmission(c0ID, r, &out, r, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Revoked: revoked}))
+			const detail = "review-file"
+			if mode == "invalid-request" {
+				// Let the dispatcher finish before the asynchronous transport close.
+				c.Start()
+				c.inbox <- &bep.ClusterConfig{}
+				<-ready
+				close(revoked)
+				c.inbox <- &bep.Request{Folder: "review-folder", Name: "../" + detail}
+				<-m.closedCh
+				c.loopWG.Wait()
+				if !strings.Contains(m.closedErr.Error(), detail) || m.name != "" {
+					t.Fatal("lost local diagnostic or delivered request", m.closedErr)
+				}
+			} else {
+				msg := &bep.Close{Reason: detail}
+				if mode == "queued" {
+					close(revoked)
+				}
+				if err := c.writeMessage(msg); err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+			}
+			decoder := getRawConnection(NewConnection(c0ID, &out, io.Discard, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionNever, testKeyGen))
+			msg, err := decoder.readMessage(make([]byte, 4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reason := msg.(*bep.Close).Reason
+			if mode == "normal" && reason != detail || mode != "normal" && reason != "" {
+				t.Errorf("wire reason %q", reason)
+			}
+		})
+	}
+}
+
+func TestPayloadAdmissionIndexWithoutFolder(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, phase := range []string{"queued", "accepted", "written", "legacy"} {
+			t.Run(fmt.Sprintf("update=%v/%s", update, phase), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					revoked := make(chan struct{})
+					if phase == "legacy" {
+						revoked = nil
+					}
+					c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Revoked: revoked}))
+					result := make(chan error, 1)
+					go func() {
+						if update {
+							result <- c.IndexUpdate(context.Background(), &IndexUpdate{Folder: "review"})
+						} else {
+							result <- c.Index(context.Background(), &Index{Folder: "review"})
+						}
+					}()
+					synctest.Wait()
+					var want error
+					if phase == "queued" {
+						close(revoked)
+						c.internalClose(context.Canceled)
+						want = ErrClosed
+					} else {
+						msg := <-c.indexBox
+						synctest.Wait()
+						if phase != "legacy" {
+							if len(result) > 0 || msg.written == nil {
+								t.Fatal("index completed before writer")
+							}
+							// The path guard must not require a folder announcement.
+							go c.writerLoop()
+							ready := make(chan struct{})
+							c.clusterConfigBox <- clusterConfigMessage{config: &ClusterConfig{}, done: ready}
+							<-ready
+							writer := &indexOutcomeWriter{entered: make(chan struct{}), resume: make(chan struct{})}
+							c.cw = &countingWriter{Writer: writer}
+							if phase == "accepted" {
+								close(revoked)
+								want = context.Canceled
+							}
+							c.indexBox <- msg
+							if phase == "written" {
+								<-writer.entered
+								close(revoked)
+								synctest.Wait()
+								if len(result) != 0 {
+									t.Fatal("returned during in-flight write")
+								}
+							}
+							close(writer.resume)
+						}
+					}
+					if err := <-result; !errors.Is(err, want) {
+						t.Fatalf("result %v, want %v", err, want)
+					}
+					c.internalClose(context.Canceled)
+					if (c.cw.Tot() > 0) != (phase == "written") {
+						t.Fatal("bytes", c.cw.Tot())
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestLegacyIndexWaitsForSlot(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, phase := range []string{"cancel", "close", "handoff"} {
+			t.Run(fmt.Sprintf("update=%v/%s", update, phase), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c := &rawConnection{idxGate: make(chan struct{}, 1), indexBox: make(chan asyncMessage), closed: make(chan struct{})}
+					c.idxGate <- struct{}{}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					files := []FileInfo{{Name: "before"}}
+					result := make(chan error, 1)
+					go func() {
+						if update {
+							result <- c.IndexUpdate(ctx, &IndexUpdate{Folder: "test", Files: files})
+						} else {
+							result <- c.Index(ctx, &Index{Folder: "test", Files: files})
+						}
+					}()
+					synctest.Wait()
+					// The producer is blocked on the slot. Change a field copied
+					// by toWire to observe when that copy happens without heap thresholds.
+					var want error
+					switch phase {
+					case "cancel":
+						cancel()
+						want = context.Canceled
+					case "close":
+						close(c.closed)
+						want = ErrClosed
+					case "handoff":
+						files[0].Name = "after"
+						<-c.idxGate
+						msg := <-c.indexBox
+						if msg.written != nil {
+							t.Fatal("legacy sender waited for writer completion")
+						}
+						var got string
+						if update {
+							got = msg.msg.(*bep.IndexUpdate).Files[0].Name
+						} else {
+							got = msg.msg.(*bep.Index).Files[0].Name
+						}
+						if got != "after" {
+							t.Fatalf("converted index before acquiring slot: %q", got)
+						}
+					}
+					if err := <-result; !errors.Is(err, want) {
+						t.Fatalf("got %v, want %v", err, want)
+					}
+				})
+			})
+		}
+	}
+}

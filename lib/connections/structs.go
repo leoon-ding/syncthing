@@ -20,6 +20,7 @@ import (
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/connections/registry"
+	"github.com/syncthing/syncthing/lib/dialer"
 	"github.com/syncthing/syncthing/lib/nat"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -46,6 +47,43 @@ type internalConn struct {
 	establishedAt time.Time
 	connectionID  string // set after Hello exchange
 	privateRelay  string // approved relay URI, separate from peer socket address
+}
+
+// PathEvidence describes what the authenticated transport proves. The
+// embedding application decides which paths its service may use.
+type PathEvidence uint8
+
+const (
+	PathUnknown PathEvidence = iota
+	PathDirect
+	PathNonRelay // End-to-end, possibly assisted (e.g. shared QUIC/STUN socket).
+	PathRelay
+)
+
+// ConnectionPath describes this connection, independent of LAN preference,
+// candidate addresses, and private relay accounting.
+type ConnectionPath struct {
+	Transport string // tcp, quic, relay or unknown
+	Inbound   bool
+	Evidence  PathEvidence
+}
+
+func (c internalConn) path() ConnectionPath {
+	p := ConnectionPath{Transport: c.connType.Transport()}
+	switch c.connType {
+	case connTypeRelayClient, connTypeRelayServer:
+		p.Evidence = PathRelay
+		p.Inbound = c.connType == connTypeRelayServer
+	case connTypeQUICClient, connTypeQUICServer:
+		p.Evidence = PathNonRelay
+		p.Inbound = c.connType == connTypeQUICServer
+	case connTypeTCPClient, connTypeTCPServer:
+		p.Inbound = c.connType == connTypeTCPServer
+		if tc, ok := c.tlsConn.(*tls.Conn); ok && dialer.IsDirectTCP(tc.NetConn()) {
+			p.Evidence = PathDirect
+		}
+	}
+	return p
 }
 
 type connType int
