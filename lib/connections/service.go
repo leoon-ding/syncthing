@@ -1813,11 +1813,15 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 				winner.Close()
 			}
 			if context.Cause(ctx) == errHintsChanged {
-				// Resolution reserved all priorities. Exclude completed groups:
-				// their new failure markers represent real attempts.
+				// Dispatch consumes the retry marker. If a stagger was interrupted,
+				// no address in any lower priority group got a chance to dial.
+				// Keep the backoff of actual attempts in this and earlier groups.
+				interrupted := slices.ContainsFunc(delayed, func(i int) bool {
+					return retry[tgts[i].addr]
+				})
 				for _, remaining := range priorities[group:] {
 					for _, tgt := range dialTargetBuckets[remaining] {
-						if retry[tgt.addr] {
+						if retry[tgt.addr] || (interrupted && remaining != prio) {
 							registry[deviceID].restoreDeadline(tgt)
 						}
 					}

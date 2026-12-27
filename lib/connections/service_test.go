@@ -2496,20 +2496,26 @@ func TestTCPRetryHintChange(t *testing.T) {
 				const addr = "tcp://127.0.0.1:22000"
 				const other = "tcp://127.0.0.1:22001"
 				const wan = "tcp://192.0.2.1:22000"
-				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) { return []string{addr, other, wan}, nil }
+				const fallback = "tcp://192.0.2.2:22000"
+				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) {
+					return []string{addr, other, wan, fallback}, nil
+				}
 				peer, _ := s.cfg.Device(id)
 				r := nextDialRegistry{id: {nextDial: map[string]time.Time{}, tcpRetry: map[string]bool{addr: true, wan: true}}}
+				// The lower priority group contains both a staggered and an ordinary address.
+				prior := time.Now().Add(-time.Second)
+				r.set(id, fallback, prior)
 				resolve := func() []dialTarget {
 					ts, _ := s.resolveDialTargets(t.Context(), time.Now(), s.cfg.RawCopy(), peer, r, false, worstDialerPriority, false)
 					return ts
 				}
 				ts := resolve()
-				if len(ts) != 3 || ts[2].priority <= ts[0].priority {
+				if len(ts) != 4 || ts[2].priority <= ts[0].priority || ts[3].priority != ts[2].priority {
 					t.Fatal("missing targets")
 				}
 				pending, tried := &admissionTestDialer{}, &admissionTestDialer{}
-				later := &admissionTestDialer{}
-				ts[0].dialer, ts[1].dialer, ts[2].dialer = pending, tried, later
+				later, ordinary := &admissionTestDialer{}, &admissionTestDialer{}
+				ts[0].dialer, ts[1].dialer, ts[2].dialer, ts[3].dialer = pending, tried, later, ordinary
 				if busy {
 					// Failure in a completed group creates a new offset, but its
 					// actual attempt must still count towards backoff.
@@ -2534,17 +2540,20 @@ func TestTCPRetryHintChange(t *testing.T) {
 				if busy {
 					sem.Give(1)
 				}
+				if got := r.get(id, fallback); !got.Equal(prior) || ordinary.calls != 0 {
+					t.Fatalf("unattempted fallback: calls %d, deadline %v, want %v", ordinary.calls, got, prior)
+				}
 				ts = resolve()
 				if pending.calls != 0 || tried.calls != 1 || later.calls != 0 || !r.get(id, other).Equal(deadline) || r[id].tcpRetry[other] != busy {
 					t.Fatalf("calls %d/%d/%d, previously attempted address has deadline %v", pending.calls, tried.calls, later.calls, r.get(id, other))
 				}
-				if len(ts) != 2 || ts[0].addr != addr || ts[1].addr != wan || !r[id].tcpRetry[addr] || !r[id].tcpRetry[wan] {
+				if len(ts) != 3 || ts[0].addr != addr || ts[1].addr != wan || ts[2].addr != fallback || !r[id].tcpRetry[addr] || !r[id].tcpRetry[wan] {
 					t.Fatalf("re-resolved %d targets, pending offsets %v", len(ts), r[id].tcpRetry)
 				}
-				ts[0].dialer, ts[1].dialer = pending, later
+				ts[0].dialer, ts[1].dialer, ts[2].dialer = pending, later, ordinary
 				start := time.Now()
 				s.dialParallel(t.Context(), id, ts, sem, r)
-				if pending.calls != 1 || later.calls != 1 || time.Since(start) != 400*time.Millisecond || r[id].tcpRetry[addr] || r[id].tcpRetry[wan] {
+				if pending.calls != 1 || later.calls != 1 || ordinary.calls != 1 || time.Since(start) != 400*time.Millisecond || r[id].tcpRetry[addr] || r[id].tcpRetry[wan] {
 					t.Fatal("lost or repeated offset")
 				}
 			})
