@@ -1287,14 +1287,14 @@ func TestPathAdmissionUpgrade(t *testing.T) {
 				var revoke, revokePrivate context.CancelFunc
 				var released [2]int
 				var activated, privateReleased int
-				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 					scope, cancel := context.WithCancel(parent)
 					i := 0
 					if revoke != nil {
 						i = 1
 					}
 					revoke = cancel
-					return scope, func() { released[i]++; cancel() }, nil
+					return scope, nil, func() { released[i]++; cancel() }, nil
 				}
 				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
 					scope, cancel := context.WithCancel(parent)
@@ -1392,13 +1392,13 @@ func TestWANLimitRevokedAdmission(t *testing.T) {
 				var revoke, revokePrivate context.CancelFunc
 				var released []string
 				if mode != "private-only" {
-					s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						if revoke != nil {
-							return parent, nil, nil
+							return parent, nil, nil, nil
 						}
 						scope, cancel := context.WithCancel(parent)
 						revoke = cancel
-						return scope, func() { released = append(released, "path"); cancel() }, nil
+						return scope, nil, func() { released = append(released, "path"); cancel() }, nil
 					}
 				}
 				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
@@ -1540,7 +1540,7 @@ func TestPathAdmission(t *testing.T) {
 					return scope, func() { activated++ }, func() { cancel(); done() }, nil
 				}
 				if mode != "legacy" {
-					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						if peer != id || path != want {
 							t.Errorf("got %v %v, want %v %v", peer, path, id, want)
 						}
@@ -1549,13 +1549,13 @@ func TestPathAdmission(t *testing.T) {
 						done := func() { cancel(); releases = append(releases, "path") }
 						switch mode {
 						case "deny":
-							return scope, done, errors.New("path denied")
+							return scope, nil, done, errors.New("path denied")
 						case "nil":
-							return nil, done, nil
+							return nil, nil, done, nil
 						case "canceled":
 							cancel()
 						}
-						return scope, done, nil
+						return scope, nil, done, nil
 					}
 				}
 				go s.handleHellos(ctx)
@@ -1656,9 +1656,9 @@ func TestDialPathSelection(t *testing.T) {
 						}
 						return path.Evidence == PathDirect
 					}
-					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						t.Error("reserved a connection before Hello")
-						return nil, nil, context.Canceled
+						return nil, nil, nil, context.Canceled
 					}
 				}
 
@@ -1717,6 +1717,461 @@ func TestDialPathSelection(t *testing.T) {
 				_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 				if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 					t.Fatalf("rejected transport: n=%d err=%v", n, err)
+				}
+			})
+		})
+	}
+}
+
+func TestPathGuardRefreshAtCommit(t *testing.T) {
+	for _, mode := range []string{"allow", "deny", "changedAgain", "quiesce", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("refresh"))
+				s, model := newPathTestService(t, id)
+				var current atomic.Bool
+				current.Store(true)
+				resume := make(chan struct{})
+				admissions, releases, reads := 0, 0, 0
+				var revoke context.CancelFunc
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admissions++
+					scope, cancel := context.WithCancel(parent)
+					revoke = cancel
+					guard := &protocol.PathGuard{Current: current.Load, Refresh: func() bool {
+						reads++
+						if !s.admissionMu.TryLock() {
+							t.Error("refresh under admission lock")
+						} else {
+							s.admissionMu.Unlock()
+						}
+						if !s.connectionsMut.TryLock() {
+							t.Error("refresh under tracker lock")
+						} else {
+							s.connectionsMut.Unlock()
+						}
+						<-resume
+						current.Store(mode != "changedAgain" && mode != "deny")
+						return mode != "deny"
+					}}
+					return scope, guard, func() { releases++; cancel() }, nil
+				}
+				go s.handleHellos(ctx)
+				gate := heldUpgradeOptions{s.cfg, make(chan struct{}), make(chan struct{})}
+				s.cfg = gate
+				s.hellos <- pathTestHello(t, id, "refresh", 20)
+				<-gate.entered
+				current.Store(false)
+				close(gate.resume)
+				synctest.Wait()
+				if reads != 1 || len(model.added) != 0 || releases != 0 {
+					t.Fatal("refresh not pending", reads, releases)
+				}
+				if mode == "quiesce" {
+					if err := s.Quiesce(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "cancel" {
+					revoke()
+				}
+				close(resume)
+				synctest.Wait()
+				want := 0
+				if mode == "allow" {
+					want = 1
+				}
+				if reads != 1 || admissions != 1 || len(model.added) != want || s.numConnectionsForDevice(id) != want || releases != 1-want {
+					t.Fatal("incorrect commit", reads, admissions, len(model.added), releases)
+				}
+				stop()
+				synctest.Wait()
+				if releases != 1 || s.numConnectionsForDevice(id) != 0 {
+					t.Fatal("leak or double release", releases)
+				}
+			})
+		})
+	}
+}
+
+func TestPathGuardRefreshDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		id := protocol.NewDeviceID([]byte("drain"))
+		s, model := newPathTestService(t, id)
+		var current atomic.Bool
+		current.Store(true)
+		entered, resume := make(chan struct{}), make(chan struct{})
+		var g *protocol.PathGuard
+		releases := 0
+		s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+			g = &protocol.PathGuard{Current: current.Load, Refresh: func() bool {
+				current.Store(true)
+				close(entered)
+				<-resume
+				return true
+			}}
+			return parent, g, func() { releases++ }, nil
+		}
+		go s.handleHellos(ctx)
+		hello := pathTestHello(t, id, "drain", 20)
+		s.hellos <- hello
+		conn := <-model.added
+		conn.Start()
+		synctest.Wait()
+		current.Store(false)
+		conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+		<-entered
+		// The reader closes independently of the writer doing the slow check.
+		hello.c.Close()
+		<-conn.Closed()
+		for g.Valid() {
+			runtime.Gosched()
+		}
+		if releases != 0 || s.numConnectionsForDevice(id) != 1 {
+			t.Error("released while refreshing")
+		}
+		close(resume)
+		synctest.Wait()
+		if releases != 1 || s.numConnectionsForDevice(id) != 0 {
+			t.Error("release incomplete", releases)
+		}
+	})
+}
+
+func TestPathGuardStaleWANWinner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var current atomic.Bool
+		current.Store(true)
+		a := &wanLimitTestConnection{id: "preferred", priority: 30, started: make(chan struct{}), done: make(chan struct{})}
+		b := &wanLimitTestConnection{id: "backup", priority: 40, started: make(chan struct{}), done: make(chan struct{})}
+		defer close(a.done)
+		defer close(b.done)
+		s := &service{}
+		s.options.SingleWANConnection = func() bool { return true }
+		g := &protocol.PathGuard{Current: current.Load, Refresh: func() bool { t.Error("tracker invoked refresh"); return false }}
+		s.connections = map[protocol.DeviceID][]trackedConnection{protocol.EmptyDeviceID: {
+			{Connection: a, guard: g},
+			{Connection: revokeOnPriority{b, func() { current.Store(false) }}},
+		}}
+		go s.runWANLimit(ctx, make(chan time.Time))
+		synctest.Wait()
+		n, _, wan, _ := s.admissionConnections(protocol.EmptyDeviceID, true)
+		if current.Load() || n != 1 || wan != 1 || s.numConnectionsForDevice(protocol.EmptyDeviceID) != 2 {
+			t.Error("stale eligibility or accounting", n, wan)
+		}
+		select {
+		case <-b.started:
+			t.Error("stale winner evicted alternative")
+		default:
+		}
+	})
+}
+
+// No interval with a valid guard and live private admission at the
+// attachment boundary. Pause just before the guard's atomic load.
+func TestPathGuardRelayAtCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		id := protocol.NewDeviceID([]byte("relay attachment"))
+		s, model := newPathTestService(t, id)
+		var current, pause atomic.Bool
+		current.Store(true)
+		entered, resume := make(chan struct{}), make(chan struct{})
+		guard := &protocol.PathGuard{Current: func() bool {
+			if pause.CompareAndSwap(true, false) {
+				close(entered)
+				<-resume
+			}
+			return current.Load()
+		}, Refresh: func() bool { current.Store(true); return true }}
+		var cancelRelay context.CancelFunc
+		var activated, released atomic.Int32
+		s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+			return parent, guard, nil, nil
+		}
+		s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+			scope, cancel := context.WithCancel(parent)
+			cancelRelay = cancel
+			return scope, func() { activated.Add(1) }, func() { released.Add(1); cancel() }, nil
+		}
+		gate := heldUpgradeOptions{s.cfg, make(chan struct{}), make(chan struct{})}
+		s.cfg = gate
+		go s.handleHellos(ctx)
+		h := pathTestHello(t, id, "relay", 50)
+		h.c.connType, h.c.privateRelay = connTypeRelayClient, "relay://test"
+		s.hellos <- h
+		<-gate.entered
+		current.Store(false)
+		pause.Store(true)
+		close(gate.resume)
+		<-entered
+		cancelRelay()
+		// Host watcher updates the cached SCM observation independently of
+		// the private relay's irrevocably canceled child scope.
+		current.Store(true)
+		close(resume)
+		synctest.Wait()
+		if len(model.added) != 0 {
+			t.Errorf("admitted canceled relay: model=%d activated=%d released=%d", len(model.added), activated.Load(), released.Load())
+		}
+		if activated.Load() != 0 || released.Load() != 1 || s.numConnectionsForDevice(id) != 0 {
+			t.Fatal("unexpected lifecycle")
+		}
+	})
+}
+
+func TestPathGuardRouteChangeCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		target                  int
+		wan, upgrade, unguarded bool
+	}{
+		{name: "singleWAN", target: 3, wan: true},
+		{name: "targetOne", target: 1},
+		{name: "fullLAN", target: 3},
+		{name: "upgrade", target: 3, wan: true, upgrade: true},
+		{name: "optionalGuard", target: 1, unguarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte(tc.name))
+				s, model := newPathTestService(t, id)
+				singleWAN := true
+				s.options.SingleWANConnection = func() bool { return singleWAN }
+				var current atomic.Bool
+				current.Store(true)
+				n := tc.target
+				if tc.wan {
+					n = 1
+				}
+				var admitted int
+				var released atomic.Int32
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admitted++
+					guard := &protocol.PathGuard{Current: current.Load}
+					if admitted > n {
+						if tc.unguarded {
+							guard = nil
+						}
+						// Restore the old route and the WAN limit during admission.
+						singleWAN = true
+						current.Store(true)
+					}
+					return parent, guard, func() { released.Add(1) }, nil
+				}
+				go s.handleHellos(ctx)
+				next := pathTestHello(t, id, "new", 50)
+				next.c.isLocal = !tc.wan
+				if tc.upgrade {
+					next.c.priority = 10
+				}
+				// The new Hello started before the final slot was filled.
+				if err := s.connectionCheckEarly(id, next.c); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < n; i++ {
+					old := pathTestHello(t, id, fmt.Sprint(i), 50)
+					old.c.isLocal, old.hello.NumConnections = !tc.wan, tc.target
+					s.hellos <- old
+					<-model.added
+				}
+				synctest.Wait()
+				current.Store(false)
+				if count, _, _, _ := s.admissionConnections(id, true); count != 0 {
+					t.Fatal("stale links still eligible", count)
+				}
+				err := s.connectionCheckEarly(id, next.c)
+				if tc.upgrade && err != nil || !tc.upgrade && !errors.Is(err, errDeviceAlreadyConnected) {
+					t.Error("incorrect reservation during refresh", err)
+				}
+				// Pass the WAN prefilter to exercise the commit independently.
+				singleWAN = false
+				s.hellos <- next
+				synctest.Wait()
+				if admitted != n+1 || released.Load() != 1 || s.numConnectionsForDevice(id) != n || s.wantConnectionsForDevice(id) != tc.target || (len(model.added) == 1) != tc.upgrade {
+					t.Errorf("admitted=%d released=%d tracked=%d target=%d new=%d", admitted, released.Load(), s.numConnectionsForDevice(id), s.wantConnectionsForDevice(id), len(model.added))
+				}
+				stop()
+				synctest.Wait()
+				if int(released.Load()) != admitted || s.numConnectionsForDevice(id) != 0 {
+					t.Error("incomplete drain", released.Load(), admitted)
+				}
+			})
+		})
+	}
+}
+
+// The first upgrade is registered but the displaced connection is still
+// writing its Close frame. It must not justify another identical upgrade.
+func TestPathGuardUpgradeDrain(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("draining upgrade"))
+				s, model := newPathTestService(t, id)
+				s.options.SingleWANConnection = func() bool { return true }
+				var oldCurrent atomic.Bool
+				oldCurrent.Store(true)
+				var admitted int
+				var released atomic.Int32
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admitted++
+					current := func() bool { return true }
+					if admitted == 1 {
+						current = oldCurrent.Load
+					}
+					return parent, &protocol.PathGuard{Current: current}, func() { released.Add(1) }, nil
+				}
+				go s.handleHellos(ctx)
+				hello := func(name string, priority int) *connWithHello {
+					h := pathTestHello(t, id, name, priority)
+					h.c.isLocal = local
+					if local {
+						h.hello.NumConnections = 1
+					}
+					return h
+				}
+				old := hello("old", 20)
+				s.hellos <- old
+				conn := <-model.added
+				conn.Start() // The other end of the pipe never reads.
+				synctest.Wait()
+				oldCurrent.Store(false)
+				a, b := hello("a", 10), hello("b", 10)
+				if err := s.connectionCheckEarly(id, b.c); err != nil {
+					t.Fatal("real upgrade rejected", err)
+				}
+				s.hellos <- a
+				<-model.added
+				synctest.Wait()
+				if s.numConnectionsForDevice(id) != 2 || released.Load() != 0 {
+					t.Fatal("old connection did not retain its reservation")
+				}
+				if err := s.connectionCheckEarly(id, b.c); !errors.Is(err, errDeviceAlreadyConnected) {
+					t.Error("draining link justified duplicate upgrade", err)
+				}
+				s.hellos <- b // The pre-Hello check could also have run before A.
+				// Wait for the serialized Hello decision, not a second Close
+				// that may be joining the blocked send through sync.Once.
+				barrier := pathTestHello(t, id, "barrier", 0)
+				barrier.err = context.Canceled
+				s.hellos <- barrier
+				old.c.Close()
+				synctest.Wait()
+				if len(model.added) != 0 || s.numConnectionsForDevice(id) != 1 || int(released.Load()) != admitted-1 {
+					t.Errorf("duplicate after drain: new=%d tracked=%d released=%d/%d", len(model.added), s.numConnectionsForDevice(id), released.Load(), admitted)
+				}
+				stop()
+				synctest.Wait()
+				if int(released.Load()) != admitted || s.numConnectionsForDevice(id) != 0 {
+					t.Error("incomplete drain", released.Load(), admitted)
+				}
+			})
+		})
+	}
+}
+
+// Without AdmitPath the standalone prefilter still considers the worst
+// link during an overlapping upgrade, until that link actually closes.
+func TestPathGuardStandaloneAdmission(t *testing.T) {
+	id := protocol.NewDeviceID([]byte("standalone"))
+	s, _ := newPathTestService(t, id)
+	s.wantConnections = map[protocol.DeviceID]int{id: 1}
+	s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(
+		nativePolicyConnection{local: true, priority: 20},
+		nativePolicyConnection{local: true, priority: 10},
+	)}
+	next := internalConn{isLocal: true, priority: 10}
+	if err := s.connectionCheckEarly(id, next); err != nil {
+		t.Fatal("standalone upgrade prefilter changed", err)
+	}
+	s.connections[id] = s.connections[id][1:]
+	if err := s.connectionCheckEarly(id, next); !errors.Is(err, errDeviceAlreadyConnected) {
+		t.Fatal("standalone limit after close", err)
+	}
+}
+
+// Hold the better TCP upgrade until a parallel relay could win. A QUIC
+// link waiting for revalidation may still keep the single WAN slot.
+func TestPathGuardPrivateRelayDialPriority(t *testing.T) {
+	for _, state := range []string{"current", "pending", "revoked", "closed"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.lanChecker = &lanChecker{cfg: s.cfg}
+				s.options.SingleWANConnection = func() bool { return true }
+				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) {
+					return []string{"tcp://192.0.2.1:22000", "private-relay://192.0.2.2:22067"}, nil
+				}
+				s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					t.Error("unexpected post-Hello admission")
+					return nil, nil, nil, context.Canceled
+				}
+				old := &wanLimitTestConnection{priority: 40, done: make(chan struct{})}
+				revoked := make(chan struct{})
+				current := state == "current"
+				guard := &protocol.PathGuard{Current: func() bool { return current }, Refresh: func() bool { current = true; return true }}
+				want := connTypeTCPClient
+				switch state {
+				case "revoked":
+					close(revoked)
+					want = connTypeRelayClient
+				case "closed":
+					close(old.done)
+					want = connTypeRelayClient
+				}
+				s.connections = map[protocol.DeviceID][]trackedConnection{id: {{Connection: old, guard: guard, pathDone: revoked}}}
+				s.wantConnections = map[protocol.DeviceID]int{id: 3}
+				peer, _ := s.cfg.Device(id)
+				targets, _ := s.resolveDialTargets(t.Context(), time.Now(), s.cfg.RawCopy(), peer, make(nextDialRegistry), false, worstDialerPriority, true)
+				resume := make(chan struct{})
+				for i, target := range targets {
+					left, right := net.Pipe()
+					t.Cleanup(func() { left.Close(); right.Close() })
+					targets[i].dialer = &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						kind := connTypeRelayClient
+						if target.uri.Scheme == "tcp" {
+							kind = connTypeTCPClient
+							<-resume
+						}
+						return newInternalConn(admissionIdentityConn{left, cert, func() {}}, kind, false, target.priority), nil
+					}}
+				}
+				result := make(chan internalConn, 1)
+				go func() {
+					winner, ok := s.dialParallel(t.Context(), id, targets, semaphore.New(4))
+					if !ok {
+						t.Error("no winner")
+					}
+					result <- winner
+				}()
+				synctest.Wait()
+				if state == "pending" && !guard.Recheck() {
+					t.Error("old path did not recover")
+				}
+				close(resume)
+				winner := <-result
+				synctest.Wait()
+				if winner.tlsConn == nil {
+					t.Fatal("missing transport")
+				}
+				defer winner.Close()
+				if err := s.connectionCheckEarly(id, winner); err != nil || winner.connType != want {
+					t.Errorf("winner=%v pre-Hello=%v, want %v", winner.connType, err, want)
 				}
 			})
 		})

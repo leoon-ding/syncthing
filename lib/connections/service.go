@@ -191,7 +191,9 @@ type Options struct {
 	// context must derive from the supplied scope. Cancel it to revoke this
 	// connection's payload admission and close it. Release follows rejection
 	// or Closed. A nil hook preserves the existing standalone behavior.
-	AdmitPath func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error)
+	// Return a fresh optional guard to check policy synchronously while
+	// asynchronous cancellation is pending. Release follows its last refresh.
+	AdmitPath func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, *protocol.PathGuard, func(), error)
 }
 
 type Service interface {
@@ -455,6 +457,17 @@ func (s *service) connectionCheckEarly(remoteID protocol.DeviceID, c internalCon
 	}
 
 	singleWAN := s.singleWANConnection()
+	if s.options.AdmitPath != nil {
+		threshold := s.cfg.Options().ConnectionPriorityUpgradeThreshold
+		s.connectionsMut.Lock()
+		defer s.connectionsMut.Unlock()
+		if !s.acceptsLocked(cfg.DeviceID, c, cfg.NumConnections(), threshold, singleWAN) {
+			return errDeviceAlreadyConnected
+		}
+		return nil
+	}
+
+	// Preserve standalone upgrade selection when no path hook is installed.
 	currentConns, worstPrio, wanCount, wanWorst := s.admissionConnections(cfg.DeviceID, singleWAN)
 	desiredConns := s.negotiatedConnectionsToDevice(cfg.DeviceID)
 	if !c.IsLocal() && singleWAN {
@@ -569,8 +582,10 @@ func (s *service) handleHellos(ctx context.Context) error {
 			}
 			admissionCtx = scope
 		}
+		var guard *protocol.PathGuard
 		if s.options.AdmitPath != nil {
-			scope, done, err := s.options.AdmitPath(admissionCtx, remoteID, c.path())
+			scope, check, done, err := s.options.AdmitPath(admissionCtx, remoteID, c.path())
+			guard = check
 			addRelease(done)
 			if err != nil || scope == nil || scope.Err() != nil {
 				c.Close()
@@ -594,7 +609,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 				activated = ready
 			}
 		}
-		tracked := trackedConnection{admissionDone: admissionCtx.Done()}
+		tracked := trackedConnection{admissionDone: admissionCtx.Done(), guard: guard}
 		if s.options.AdmitPath != nil {
 			tracked.pathDone = pathCtx.Done()
 		}
@@ -622,6 +637,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 		}
 		admission := protocol.ConnectionAdmission{Announcement: announce, Folder: folderAdmit}
 		if s.options.AdmitPath != nil {
+			admission.Guard = guard
 			admission.Revoked = tracked.pathDone
 			if tracked.pathDone != tracked.admissionDone {
 				admission.RelayRevoked = tracked.admissionDone
@@ -630,10 +646,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 		protoConn := protocol.NewConnectionWithAdmission(remoteID, rd, wr, c, s.model, c, deviceCfg.Compression.ToProtocol(), s.keyGen, admission)
 		tracked.Connection = protoConn
 		threshold := s.cfg.Options().ConnectionPriorityUpgradeThreshold
-		s.admissionMu.Lock()
-		added := !s.quiescing && s.accountAddedConnection(tracked, hello, threshold)
-		s.admissionMu.Unlock()
-		if !added {
+		if !s.attach(tracked, hello, threshold) {
 			c.Close()
 			release()
 			continue
@@ -642,6 +655,7 @@ func (s *service) handleHellos(ctx context.Context) error {
 		go func() {
 			<-protoConn.Closed()
 			stopAdmission()
+			guard.Stop()
 			release()
 			s.accountRemovedConnection(protoConn)
 			s.dialNowDevicesMut.Lock()
@@ -653,6 +667,10 @@ func (s *service) handleHellos(ctx context.Context) error {
 		slog.InfoContext(ctx, "Established secure connection", remoteID.LogAttr(), slog.Any("connection", c))
 
 		s.model.AddConnection(protoConn, hello)
+		if guard != nil && (tracked.revoked() || !guard.Recheck() || tracked.revoked()) {
+			protoConn.Close(context.Canceled)
+			continue
+		}
 		activated()
 		continue
 	}
@@ -1585,7 +1603,10 @@ func (s *service) privateRelayDialPriority(deviceID protocol.DeviceID, targets [
 	if s.options.Lookup == nil || !s.singleWANConnection() {
 		return noPromotion
 	}
-	if current, _, _, _ := s.admissionConnections(deviceID, true); current != 0 {
+	// A path awaiting revalidation can still reserve the WAN slot. A
+	// promoted relay could win the race, discard a better TCP upgrade,
+	// then be rejected before Hello because the old link recovered.
+	if s.hasRetainedConnection(deviceID) {
 		return noPromotion
 	}
 	priority := noPromotion
@@ -1898,6 +1919,25 @@ func (s *service) admissionConnections(id protocol.DeviceID, singleWAN bool) (co
 	return
 }
 
+// Count the links this candidate would keep. A stale observation can
+// recover and still reserves its slot. A worse link awaiting Close must
+// not justify a second upgrade once enough better links are registered.
+func (c *deviceConnectionTracker) acceptsLocked(id protocol.DeviceID, candidate protocol.ConnectionInfo, localTarget, threshold int, singleWAN bool) bool {
+	remaining := negotiatedConnections(localTarget, c.wantConnections[id])
+	cutoff := candidate.Priority() + threshold
+	limitWAN := singleWAN && !candidate.IsLocal()
+	for _, conn := range c.connections[id] {
+		if !conn.retained(singleWAN) || cutoff < conn.Priority() {
+			continue
+		}
+		remaining--
+		if remaining == 0 || (limitWAN && !conn.IsLocal()) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *service) desiredConnectionsToDevice(deviceID protocol.DeviceID, singleWAN bool) int {
 	_, ok := s.cfg.Device(deviceID)
 	if !ok {
@@ -1921,8 +1961,10 @@ func (s *service) negotiatedConnectionsToDevice(deviceID protocol.DeviceID) int 
 		return 0
 	}
 
-	otherSide := s.wantConnectionsForDevice(deviceID)
-	thisSide := cfg.NumConnections()
+	return negotiatedConnections(cfg.NumConnections(), s.wantConnectionsForDevice(deviceID))
+}
+
+func negotiatedConnections(thisSide, otherSide int) int {
 	switch {
 	case otherSide <= 0:
 		// The other side doesn't support multiple connections, or we
@@ -1952,6 +1994,7 @@ type trackedConnection struct {
 	protocol.Connection
 
 	admissionDone, pathDone <-chan struct{}
+	guard                   *protocol.PathGuard
 }
 
 func (c trackedConnection) revoked() bool {
@@ -1965,6 +2008,10 @@ func (c trackedConnection) revoked() bool {
 }
 
 func (c trackedConnection) usable(singleWAN bool) bool {
+	return c.guard.Valid() && c.retained(singleWAN)
+}
+
+func (c trackedConnection) retained(singleWAN bool) bool {
 	// Preserve legacy accounting for closed but unreleased connections
 	// outside single-WAN mode. Revocation applies in either mode.
 	if singleWAN {
@@ -1986,14 +2033,63 @@ type deviceConnectionTracker struct {
 	wantConnections map[protocol.DeviceID]int                 // number of connections they want
 }
 
-func (c *deviceConnectionTracker) accountAddedConnection(conn trackedConnection, h protocol.Hello, upgradeThreshold int) bool {
+// Called only for the single-WAN dial race. Closed links awaiting
+// release no longer prevent a disconnected device from racing a relay.
+func (c *deviceConnectionTracker) hasRetainedConnection(id protocol.DeviceID) bool {
 	c.connectionsMut.Lock()
 	defer c.connectionsMut.Unlock()
-	// Commit the upgrade only after both locks are held. Rejection must
-	// leave the old links, negotiated target and metrics untouched.
-	if conn.revoked() {
-		return false
+	for _, conn := range c.connections[id] {
+		if conn.retained(true) {
+			return true
+		}
 	}
+	return false
+}
+
+// Retry only the final commit, never admission or reservation. A second
+// invalidation is left to the next dial rather than spinning under churn.
+func (s *service) attach(conn trackedConnection, hello protocol.Hello, threshold int) bool {
+	for attempt := 0; ; attempt++ {
+		added, stale := s.tryAttach(conn, hello, threshold)
+		if !stale || attempt > 0 || conn.revoked() || !conn.guard.Recheck() {
+			return added
+		}
+	}
+}
+
+func (s *service) tryAttach(conn trackedConnection, hello protocol.Hello, threshold int) (added, stale bool) {
+	var localTarget int
+	var singleWAN bool
+	if s.options.AdmitPath != nil {
+		// Sample host policy outside both locks, including after a refresh.
+		cfg, ok := s.cfg.Device(conn.DeviceID())
+		if !ok || cfg.Paused {
+			return false, false
+		}
+		localTarget, singleWAN = cfg.NumConnections(), s.singleWANConnection()
+	}
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.quiescing {
+		return false, false
+	}
+	s.connectionsMut.Lock()
+	defer s.connectionsMut.Unlock()
+	// Use the existing group's target, before publishing the new Hello.
+	if s.options.AdmitPath != nil && !s.acceptsLocked(conn.DeviceID(), conn, localTarget, threshold, singleWAN) {
+		return false, false
+	}
+	if !conn.guard.Valid() {
+		return false, true
+	}
+	if conn.revoked() {
+		return false, false
+	}
+	s.accountAddedConnectionLocked(conn, hello, threshold)
+	return true, false
+}
+
+func (c *deviceConnectionTracker) accountAddedConnectionLocked(conn trackedConnection, h protocol.Hello, upgradeThreshold int) {
 	// Lazily initialize the maps
 	if c.connections == nil {
 		c.connections = make(map[protocol.DeviceID][]trackedConnection)
@@ -2011,7 +2107,6 @@ func (c *deviceConnectionTracker) accountAddedConnection(conn trackedConnection,
 
 	// Close any connections we no longer want to retain.
 	c.closeWorsePriorityConnectionsLocked(d, conn.Priority()-upgradeThreshold)
-	return true
 }
 
 func (c *deviceConnectionTracker) accountRemovedConnection(conn protocol.Connection) {
@@ -2035,7 +2130,7 @@ func (c *deviceConnectionTracker) accountRemovedConnection(conn protocol.Connect
 	// Update active connections metric
 	metricDeviceActiveConnections.WithLabelValues(d.String()).Dec()
 
-	l.Debugf("Removed connection for %s (now %d)", d.Short(), c.connections[d])
+	l.Debugf("Removed connection for %s (now %d)", d.Short(), len(c.connections[d]))
 }
 
 func (c *deviceConnectionTracker) numConnectionsForDevice(d protocol.DeviceID) int {

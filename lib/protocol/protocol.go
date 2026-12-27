@@ -24,6 +24,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lz4 "github.com/pierrec/lz4/v4"
@@ -243,10 +244,57 @@ func NewConnectionWithAnnouncement(deviceID DeviceID, reader io.Reader, writer i
 	return NewConnectionWithAdmission(deviceID, reader, writer, closer, model, connInfo, compress, keyGen, ConnectionAdmission{Announcement: announce, Folder: admission})
 }
 
+// PathGuard belongs to a single connection. The callbacks are immutable.
+// Current must only read local, concurrency-safe signals, including after
+// release. It can run under tracker or request locks. Refresh may re-observe
+// the original binding but must never wait for connection shutdown, I/O or
+// the asynchronous revocation worker. A nil guard has no additional policy.
+type PathGuard struct {
+	Current func() bool
+	Refresh func() bool
+
+	mu      sync.Mutex
+	stopped atomic.Bool
+}
+
+func (g *PathGuard) Valid() bool {
+	return g == nil || !g.stopped.Load() && g.Current != nil && g.Current() && !g.stopped.Load()
+}
+
+// Recheck serializes stale reads, without involving the engine locks. A
+// successful refresh does not prove that the replacement is still current.
+func (g *PathGuard) Recheck() bool {
+	if g.Valid() {
+		return true
+	}
+	if g.stopped.Load() {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.Valid() {
+		return true
+	}
+	if g.stopped.Load() || g.Refresh == nil || !g.Refresh() {
+		return false
+	}
+	return g.Valid()
+}
+
+// Stop seals slow checks and joins the last one before releasing its owner.
+func (g *PathGuard) Stop() {
+	if g != nil {
+		g.stopped.Store(true)
+		g.mu.Lock()
+		g.mu.Unlock()
+	}
+}
+
 // ConnectionAdmission combines the optional folder checks with a lifetime
 // fence for the entire connection. Closing Revoked denies new payloads even
 // while transport shutdown is pending. The owner must also close the connection.
 type ConnectionAdmission struct {
+	Guard   *PathGuard
 	Revoked <-chan struct{}
 	// A private relay may have an additional, independently revoked lease.
 	RelayRevoked <-chan struct{}
@@ -260,7 +308,7 @@ func NewConnectionWithAdmission(deviceID DeviceID, reader io.Reader, writer io.W
 	// in at the lowest level in the stack. At the end of construction,
 	// before returning, we add the connection to cwm so that it can be used
 	// by the model.
-	revoked := payloadFence{path: admission.Revoked, relay: admission.RelayRevoked}
+	revoked := payloadFence{path: admission.Revoked, relay: admission.RelayRevoked, guard: admission.Guard}
 	cwm := &connectionWrappingModel{model: model, revoked: revoked}
 
 	// Encryption / decryption is first (outermost) before conversion to
@@ -663,7 +711,10 @@ func (c *rawConnection) writeClusterConfig(message clusterConfigMessage) (bool, 
 			return false, nil
 		}
 	}
-	err := c.writeMessage(message.config.toWire())
+	err := c.writeMessage(message.config.toWire(), message.scopes...)
+	if errors.Is(err, errScopeCanceled) {
+		return false, nil
+	}
 	if err == nil {
 		c.recordWrittenAnnouncement(message.config)
 	}
@@ -715,7 +766,19 @@ func (c *rawConnection) readerLoop() {
 	}
 }
 
-type payloadFence struct{ path, relay <-chan struct{} }
+type payloadFence struct {
+	path, relay <-chan struct{}
+	guard       *PathGuard
+}
+
+// Another worker can publish a valid observation while we check. Read
+// irreversible revocations last, on both the fast and the refresh paths.
+func (f payloadFence) allows() bool {
+	if !f.guard.Valid() && (f.closed() || !f.guard.Recheck()) {
+		return false
+	}
+	return !f.closed()
+}
 
 func (f payloadFence) closed() bool {
 	select {
@@ -773,7 +836,7 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			return newProtocolError(err, msgContext)
 		}
 
-		if c.revoked.closed() {
+		if !c.revoked.allows() {
 			return context.Canceled
 		}
 		switch msg := msg.(type) {
@@ -798,7 +861,7 @@ func (c *rawConnection) dispatcherLoop() (err error) {
 			go c.handleRequest(requestFromWire(msg))
 
 		case *bep.Response:
-			c.handleResponse(responseFromWire(msg))
+			err = c.handleResponse(responseFromWire(msg))
 
 		case *bep.DownloadProgress:
 			err = c.model.DownloadProgress(downloadProgressFromWire(msg))
@@ -975,13 +1038,27 @@ func checkFilename(name string) error {
 	return nil
 }
 
+// Only a connection-level denial at the final model handoff should close
+// the connection. The model itself may cancel an individual request.
+var errRequestPathRevoked = fmt.Errorf("request path revoked: %w", context.Canceled)
+
 func (c *rawConnection) handleRequest(req *Request) {
 	// The dispatcher may have started this goroutine before revocation.
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
+		// A synchronous denial need not have canceled the lifetime yet.
+		// This worker is outside the dispatcher. Close to settle the peer's request.
+		if c.revoked.guard != nil {
+			c.internalClose(context.Canceled)
+		}
 		return
 	}
 	res, err := c.model.Request(req)
 	if err != nil {
+		// The writer cannot take a response before the first announcement.
+		if errors.Is(err, errRequestPathRevoked) {
+			c.internalClose(context.Canceled)
+			return
+		}
 		resp := &Response{
 			ID:   req.ID,
 			Code: errorToCode(err),
@@ -1008,14 +1085,36 @@ func (c *rawConnection) handleRequest(req *Request) {
 	res.Close()
 }
 
-func (c *rawConnection) handleResponse(resp *Response) {
+func (c *rawConnection) handleResponse(resp *Response) error {
 	c.awaitingMut.Lock()
-	if rc := c.awaiting[resp.ID]; rc != nil && !c.revoked.closed() {
-		delete(c.awaiting, resp.ID)
-		rc <- asyncResult{resp.Data, codeToError(resp.Code)}
-		close(rc)
+	rc := c.awaiting[resp.ID]
+	if rc != nil && !c.revoked.guard.Valid() && !c.revoked.closed() {
+		c.awaitingMut.Unlock()
+		if !c.revoked.guard.Recheck() {
+			return context.Canceled
+		}
+		c.awaitingMut.Lock()
+		// Cancellation or close may have retired this exact waiter.
+		if c.awaiting[resp.ID] != rc {
+			c.awaitingMut.Unlock()
+			return nil
+		}
+		if !c.revoked.guard.Valid() {
+			c.awaitingMut.Unlock()
+			return context.Canceled
+		}
 	}
-	c.awaitingMut.Unlock()
+	defer c.awaitingMut.Unlock()
+	if rc == nil {
+		return nil
+	}
+	if c.revoked.closed() {
+		return context.Canceled
+	}
+	delete(c.awaiting, resp.ID)
+	rc <- asyncResult{resp.Data, codeToError(resp.Code)}
+	close(rc)
+	return nil
 }
 
 func (c *rawConnection) send(ctx context.Context, msg proto.Message, done chan struct{}) bool {
@@ -1161,9 +1260,28 @@ initial:
 			preferIndex = false
 		}
 
-		if hm.ctx != nil && hm.ctx.Err() != nil {
+		// A scope can be canceled in the queue or during a path refresh.
+		// Both cases retire the same borrow and report the same result.
+		var started time.Time
+		var err error
+		switch {
+		case hm.ctx != nil && hm.ctx.Err() != nil:
+			err = errScopeCanceled
+		case hm.written != nil && c.folderAdmit != nil && !c.indexAnnouncementReady(hm.msg):
+			// A withdrawal may have overtaken the queued index.
+			c.logIndexWire("announcement_deferred", hm.msg, hm.indexQueued, time.Time{}, errIndexAnnouncementPending)
+			hm.written <- errIndexAnnouncementPending
+			continue
+		default:
+			if !hm.indexQueued.IsZero() {
+				started = time.Now()
+				c.logIndexWire("write_started", hm.msg, hm.indexQueued, started, nil)
+			}
+			err = c.writeMessage(hm.msg, hm.ctx)
+		}
+		if errors.Is(err, errScopeCanceled) {
 			if response, ok := hm.msg.(*bep.Response); ok {
-				hm.msg = (&Response{ID: int(response.Id), Code: errorToCode(ErrGeneric)}).toWire()
+				err = c.writeMessage((&Response{ID: int(response.Id), Code: errorToCode(ErrGeneric)}).toWire())
 			} else {
 				c.logIndexWire("canceled_before_write", hm.msg, hm.indexQueued, time.Time{}, context.Cause(hm.ctx))
 				if hm.written != nil {
@@ -1175,19 +1293,6 @@ initial:
 				continue
 			}
 		}
-		// Recheck in wire order: a pause/withdrawal may have been written
-		// after the sender observed readiness but before this handoff.
-		if hm.written != nil && c.folderAdmit != nil && !c.indexAnnouncementReady(hm.msg) {
-			c.logIndexWire("announcement_deferred", hm.msg, hm.indexQueued, time.Time{}, errIndexAnnouncementPending)
-			hm.written <- errIndexAnnouncementPending
-			continue
-		}
-		var started time.Time
-		if !hm.indexQueued.IsZero() {
-			started = time.Now()
-			c.logIndexWire("write_started", hm.msg, hm.indexQueued, time.Time{}, nil)
-		}
-		err := c.writeMessage(hm.msg)
 		if !hm.indexQueued.IsZero() {
 			phase := "write_completed"
 			if err != nil {
@@ -1208,19 +1313,29 @@ initial:
 	}
 }
 
+var errScopeCanceled = errors.New("message admission canceled before write")
+
 // Check after encoding/compression and immediately before handing a complete
 // frame to the writer. A frame already handed off may be in flight.
-func (c *rawConnection) writeFrame(msg proto.Message, frame []byte, uncompressed int) (int, error) {
-	if c.revoked.closed() {
-		switch m := msg.(type) {
-		case *bep.Close:
-			// Revocation may have raced encoding of a diagnostic reason.
-			if m.Reason != "" {
-				return 0, context.Canceled
-			}
-		case *bep.Ping:
-		default:
+func (c *rawConnection) writeFrame(msg proto.Message, frame []byte, uncompressed int, scopes []context.Context) (int, error) {
+	switch m := msg.(type) {
+	case *bep.Close:
+		if m.Reason != "" && (!c.revoked.guard.Valid() || c.revoked.closed()) {
 			return 0, context.Canceled
+		}
+	case *bep.Ping:
+	default:
+		if !c.revoked.allows() {
+			return 0, context.Canceled
+		}
+		// Folder revocation can also race a successful path observation,
+		// including one published by another worker.
+		if c.revoked.guard != nil {
+			for _, scope := range scopes {
+				if scope != nil && scope.Err() != nil {
+					return 0, errScopeCanceled
+				}
+			}
 		}
 	}
 	n, err := c.cw.Write(frame)
@@ -1229,13 +1344,15 @@ func (c *rawConnection) writeFrame(msg proto.Message, frame []byte, uncompressed
 	return n, err
 }
 
-func (c *rawConnection) writeMessage(msg proto.Message) error {
-	// Close errors can include filenames. Keep the original error local.
-	if _, ok := msg.(*bep.Close); ok && c.revoked.closed() {
+func (c *rawConnection) writeMessage(msg proto.Message, scopes ...context.Context) error {
+	// Closing must not wait for a refresh or expose a stale diagnostic.
+	if _, ok := msg.(*bep.Close); ok && (!c.revoked.guard.Valid() || c.revoked.closed()) {
 		msg = &bep.Close{}
 	}
-	msgContext, _ := messageContext(msg)
-	l.Debugf("Writing %v", msgContext)
+	if l.ShouldDebug("protocol") {
+		msgContext, _ := messageContext(msg)
+		l.Debugf("Writing %v", msgContext)
+	}
 
 	size := proto.Size(msg)
 	hdr := &bep.Header{
@@ -1257,7 +1374,7 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	}
 
 	if c.shouldCompressMessage(msg) {
-		ok, err := c.writeCompressedMessage(msg, buf[overhead:])
+		ok, err := c.writeCompressedMessage(msg, buf[overhead:], scopes)
 		if ok {
 			return err
 		}
@@ -1272,9 +1389,11 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(size))
 
-	n, err := c.writeFrame(msg, buf, totSize)
+	n, err := c.writeFrame(msg, buf, totSize, scopes)
 
-	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message), err=%v", n, hdrSize, size, err)
+	if l.ShouldDebug("protocol") {
+		l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message), err=%v", n, hdrSize, size, err)
+	}
 	if err != nil {
 		return fmt.Errorf("writing message: %w", err)
 	}
@@ -1285,7 +1404,7 @@ func (c *rawConnection) writeMessage(msg proto.Message) error {
 //
 // The first return value indicates whether compression succeeded.
 // If not, the caller should retry without compression.
-func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []byte) (ok bool, err error) {
+func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []byte, scopes []context.Context) (ok bool, err error) {
 	hdr := &bep.Header{
 		Type:        typeOf(msg),
 		Compression: bep.MessageCompression_MESSAGE_COMPRESSION_LZ4,
@@ -1319,8 +1438,10 @@ func (c *rawConnection) writeCompressedMessage(msg proto.Message, marshaled []by
 	// Message length
 	binary.BigEndian.PutUint32(buf[2+hdrSize:], uint32(compressedSize))
 
-	n, err := c.writeFrame(msg, buf[:totSize], cOverhead+len(marshaled))
-	l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message (%d uncompressed)), err=%v", n, hdrSize, compressedSize, len(marshaled), err)
+	n, err := c.writeFrame(msg, buf[:totSize], cOverhead+len(marshaled), scopes)
+	if l.ShouldDebug("protocol") {
+		l.Debugf("wrote %d bytes on the wire (2 bytes length, %d bytes header, 4 bytes message length, %d bytes message (%d uncompressed)), err=%v", n, hdrSize, compressedSize, len(marshaled), err)
+	}
 	if err != nil {
 		return true, fmt.Errorf("writing message: %w", err)
 	}
@@ -1612,28 +1733,31 @@ type connectionWrappingModel struct {
 }
 
 func (c *connectionWrappingModel) Index(m *Index) error {
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
 		return context.Canceled
 	}
 	return c.model.Index(c.conn, m)
 }
 
 func (c *connectionWrappingModel) IndexUpdate(idxUp *IndexUpdate) error {
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
 		return context.Canceled
 	}
 	return c.model.IndexUpdate(c.conn, idxUp)
 }
 
 func (c *connectionWrappingModel) Request(req *Request) (RequestResponse, error) {
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
+		if c.revoked.guard != nil {
+			return nil, errRequestPathRevoked
+		}
 		return nil, context.Canceled
 	}
 	return c.model.Request(c.conn, req)
 }
 
 func (c *connectionWrappingModel) ClusterConfig(config *ClusterConfig) error {
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
 		return context.Canceled
 	}
 	return c.model.ClusterConfig(c.conn, config)
@@ -1644,7 +1768,7 @@ func (c *connectionWrappingModel) Closed(err error) {
 }
 
 func (c *connectionWrappingModel) DownloadProgress(p *DownloadProgress) error {
-	if c.revoked.closed() {
+	if !c.revoked.allows() {
 		return context.Canceled
 	}
 	return c.model.DownloadProgress(c.conn, p)
