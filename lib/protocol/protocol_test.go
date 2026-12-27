@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2246,5 +2247,306 @@ func TestLegacyIndexWaitsForSlot(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestPathGuardResponse(t *testing.T) {
+	for _, mode := range []string{"allow", "deny", "retired", "replaced", "relay", "closed", "changedAgain"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var current atomic.Bool
+				relay := make(chan struct{})
+				entered, resume := make(chan struct{}), make(chan struct{})
+				g := &PathGuard{Current: current.Load, Refresh: func() bool {
+					close(entered)
+					<-resume
+					current.Store(mode != "deny" && mode != "changedAgain")
+					return mode != "deny"
+				}}
+				c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Guard: g, RelayRevoked: relay}))
+				old, next := make(chan asyncResult, 1), make(chan asyncResult, 1)
+				c.awaiting[7] = old
+				done := make(chan error, 1)
+				go func() { done <- c.handleResponse(&Response{ID: 7, Data: []byte("block")}) }()
+				<-entered
+				if !c.awaitingMut.TryLock() {
+					close(resume)
+					t.Fatal("refresh holds waiting table")
+				}
+				switch mode {
+				case "retired":
+					delete(c.awaiting, 7)
+				case "replaced":
+					c.awaiting[7] = next
+				case "relay":
+					close(relay)
+				}
+				c.awaitingMut.Unlock()
+				if mode == "closed" {
+					c.internalClose(ErrClosed)
+				}
+				close(resume)
+				err := <-done
+				if mode == "allow" {
+					if err != nil || len(old) != 1 || string((<-old).val) != "block" || c.awaiting[7] != nil {
+						t.Fatal("not delivered", err)
+					}
+				} else if len(old) != 0 || len(next) != 0 || mode == "replaced" && c.awaiting[7] != next {
+					t.Fatal("late response delivered or replacement deleted")
+				}
+				if (mode == "deny" || mode == "relay" || mode == "changedAgain") && !errors.Is(err, context.Canceled) {
+					t.Error("denial did not terminate dispatcher", err)
+				}
+				c.internalClose(ErrClosed)
+			})
+		})
+	}
+}
+
+func TestPathGuardWriterCancellation(t *testing.T) {
+	for _, kind := range []string{"announcement", "index", "response", "relay"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				scope, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				var current atomic.Bool
+				relay := make(chan struct{})
+				entered, resume := make(chan struct{}), make(chan struct{})
+				g := &PathGuard{Current: current.Load, Refresh: func() bool { close(entered); <-resume; current.Store(true); return true }}
+				var out bytes.Buffer
+				c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), &out, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionAlways, testKeyGen, ConnectionAdmission{Guard: g, RelayRevoked: relay}))
+				go c.writerLoop()
+				current.Store(kind != "announcement")
+				cc := &ClusterConfig{Folders: []Folder{{ID: "a"}, {ID: "b"}}}
+				written := make(chan error, 1)
+				done := make(chan struct{})
+				c.clusterConfigBox <- clusterConfigMessage{config: cc, scopes: []context.Context{t.Context(), scope}, done: done}
+				if kind != "announcement" {
+					<-done
+					out.Reset()
+					current.Store(false)
+					if kind == "response" {
+						done = make(chan struct{})
+						c.outbox <- asyncMessage{ctx: scope, done: done, msg: &bep.Response{Id: 9, Data: make([]byte, 4096)}}
+					} else {
+						c.indexBox <- asyncMessage{ctx: scope, written: written, msg: &bep.Index{Folder: "a"}}
+					}
+				}
+				<-entered
+				cause := errors.New("folder revoked")
+				if kind == "relay" {
+					close(relay)
+				} else {
+					cancel(cause)
+				}
+				close(resume)
+				synctest.Wait()
+				switch kind {
+				case "index", "relay":
+					want := cause
+					if kind == "relay" {
+						want = context.Canceled
+					}
+					if len(written) != 1 || !errors.Is(<-written, want) {
+						t.Error("wrong index completion")
+					}
+				default:
+					select {
+					case <-done:
+					default:
+						t.Error("writer abandoned completion")
+					}
+				}
+				if kind == "response" {
+					c.cr = &countingReader{Reader: &out}
+					msg, err := c.readMessage(make([]byte, 4))
+					r, ok := msg.(*bep.Response)
+					if err != nil || !ok || r.Id != 9 || len(r.Data) != 0 || r.Code == 0 {
+						t.Error("wrong canceled response", err)
+					}
+				} else if out.Len() != 0 {
+					t.Error("canceled payload written", out.Len())
+				}
+				select {
+				case <-c.closed:
+					if kind != "relay" {
+						t.Error("folder cancellation closed connection")
+					}
+				default:
+					if kind == "relay" {
+						t.Error("revoked writer remained open")
+					}
+				}
+				c.internalClose(ErrClosed)
+			})
+		})
+	}
+}
+
+func TestPathGuardConcurrentRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var current atomic.Bool
+		var reads atomic.Int32
+		gate := make(chan struct{})
+		started := make(chan struct{}, 16)
+		g := &PathGuard{Current: current.Load, Refresh: func() bool { reads.Add(1); started <- struct{}{}; <-gate; current.Store(true); return true }}
+		const n = 16
+		result := make(chan error, n)
+		c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Guard: g}))
+		for range n {
+			go func() { result <- c.model.DownloadProgress(&DownloadProgress{}) }()
+		}
+		<-started
+		if len(result) != 0 || reads.Load() != 1 {
+			t.Error("refresh not shared", len(result), reads.Load())
+		}
+		close(gate)
+		for range n {
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if reads.Load() != 1 {
+			t.Error("repeated refresh", reads.Load())
+		}
+	})
+}
+
+// The dispatcher has already handed a request to a worker. Its caller must
+// not be left waiting for an answer if only the worker sees the stale path.
+func TestPathGuardAsyncDenial(t *testing.T) {
+	m := newTestModel()
+	guard := &PathGuard{Current: func() bool { return false }, Refresh: func() bool { return false }}
+	c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), io.Discard, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Guard: guard}))
+	c.handleRequest(&Request{Name: "never-read"})
+	if m.name != "" || !errors.Is(m.closedErr, context.Canceled) {
+		t.Fatal("worker left request pending", m.name, m.closedErr)
+	}
+}
+
+func TestPathGuardConcurrentPublication(t *testing.T) {
+	for _, kind := range []string{"incoming", "outgoing"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var current, pause atomic.Bool
+				current.Store(true)
+				entered, resume := make(chan struct{}), make(chan struct{})
+				guard := &PathGuard{Current: func() bool {
+					// Simulate preemption just before loading the atomic observation.
+					if pause.CompareAndSwap(true, false) {
+						close(entered)
+						<-resume
+					}
+					return current.Load()
+				}, Refresh: func() bool { current.Store(true); return true }}
+				var out bytes.Buffer
+				m := newTestModel()
+				relay := make(chan struct{})
+				c := getRawConnection(NewConnectionWithAdmission(c0ID, bytes.NewReader(nil), &out, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Guard: guard, RelayRevoked: relay}))
+				defer c.internalClose(ErrClosed)
+				go c.writerLoop()
+				ready := make(chan struct{})
+				c.clusterConfigBox <- clusterConfigMessage{config: &ClusterConfig{}, done: ready}
+				<-ready
+				out.Reset()
+				scope, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				current.Store(false)
+				pause.Store(true)
+				done := make(chan struct{})
+				if kind == "incoming" {
+					m.ccFn = func(*ClusterConfig) { t.Error("Model accepted cluster config after relay revocation") }
+					go func() {
+						defer close(done)
+						if err := c.model.ClusterConfig(&ClusterConfig{}); !errors.Is(err, context.Canceled) {
+							t.Errorf("incoming announcement: %v", err)
+						}
+					}()
+				} else {
+					c.outbox <- asyncMessage{ctx: scope, done: done, msg: &bep.Response{Id: 7, Data: []byte("restricted")}}
+				}
+				<-entered
+				if kind == "incoming" {
+					close(relay)
+				} else {
+					cancel(ErrFolderAccessClosed)
+				}
+				// Concurrent revalidation, e.g. from a second worker or a watcher.
+				if !guard.Recheck() {
+					t.Fatal("Refresh failed")
+				}
+				close(resume)
+				<-done
+				if kind == "outgoing" {
+					c.cr = &countingReader{Reader: &out}
+					msg, err := c.readMessage(make([]byte, 4))
+					r, ok := msg.(*bep.Response)
+					if err != nil || !ok || r.Id != 7 || r.Code != errorToCode(ErrGeneric) || len(r.Data) != 0 || out.Len() != 0 {
+						t.Errorf("expected one empty error response after revocation, got %v (%v)", msg, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Interpose at the worker's handoff to the decoding stack, independently
+// of how many checks the dispatcher and worker perform before that point.
+type requestGateModel struct {
+	rawModel
+	before func() error
+}
+
+func (m requestGateModel) Request(req *Request) (RequestResponse, error) {
+	if err := m.before(); err != nil {
+		return nil, err
+	}
+	return m.rawModel.Request(req)
+}
+
+func TestPathGuardAsyncLateDenial(t *testing.T) {
+	for _, policy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("policy=%t", policy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var current atomic.Bool
+				current.Store(true)
+				m := newTestModel()
+				r, w := io.Pipe()
+				defer w.Close()
+				guard := &PathGuard{Current: current.Load, Refresh: func() bool { return false }}
+				c := getRawConnection(NewConnectionWithAdmission(c0ID, r, io.Discard, r, m, new(mockedConnectionInfo), CompressionNever, testKeyGen, ConnectionAdmission{Guard: guard}))
+				called := false
+				c.model = requestGateModel{c.model, func() error {
+					called = true
+					if !policy {
+						return context.Canceled
+					}
+					current.Store(false)
+					return nil
+				}}
+				c.Start()
+				defer func() { c.internalClose(ErrClosed); c.loopWG.Wait() }()
+				c.inbox <- &bep.ClusterConfig{}
+				c.inbox <- &bep.Request{Id: 7, Name: "never-read"}
+				synctest.Wait()
+				if !called || m.name != "" {
+					t.Fatal("did not stop at final model handoff")
+				}
+				// No local announcement yet. The writer cannot take a response.
+				select {
+				case <-c.closed:
+					if !policy || !errors.Is(m.closedErr, context.Canceled) {
+						t.Error("unexpected closure", m.closedErr)
+					}
+				case pending := <-c.outbox:
+					resp, ok := pending.msg.(*bep.Response)
+					if policy || !ok || resp.Id != 7 || resp.Code != errorToCode(ErrGeneric) || len(resp.Data) != 0 {
+						t.Error("unexpected response", pending.msg)
+					}
+				default:
+					t.Error("request was abandoned")
+				}
+			})
+		})
 	}
 }

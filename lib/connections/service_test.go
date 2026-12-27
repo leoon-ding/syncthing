@@ -825,7 +825,7 @@ func TestDisconnectedPrivateRelayStartsWithWANAttempt(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					s.dialParallel(context.Background(), protocol.LocalDeviceID, targets, semaphore.New(8))
+					s.dialParallel(context.Background(), protocol.LocalDeviceID, targets, semaphore.New(8), nil)
 				}()
 				synctest.Wait()
 				if len(attempts) != 1 || <-attempts != targets[0].addr {
@@ -1287,14 +1287,14 @@ func TestPathAdmissionUpgrade(t *testing.T) {
 				var revoke, revokePrivate context.CancelFunc
 				var released [2]int
 				var activated, privateReleased int
-				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 					scope, cancel := context.WithCancel(parent)
 					i := 0
 					if revoke != nil {
 						i = 1
 					}
 					revoke = cancel
-					return scope, func() { released[i]++; cancel() }, nil
+					return scope, nil, func() { released[i]++; cancel() }, nil
 				}
 				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
 					scope, cancel := context.WithCancel(parent)
@@ -1392,13 +1392,13 @@ func TestWANLimitRevokedAdmission(t *testing.T) {
 				var revoke, revokePrivate context.CancelFunc
 				var released []string
 				if mode != "private-only" {
-					s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						if revoke != nil {
-							return parent, nil, nil
+							return parent, nil, nil, nil
 						}
 						scope, cancel := context.WithCancel(parent)
 						revoke = cancel
-						return scope, func() { released = append(released, "path"); cancel() }, nil
+						return scope, nil, func() { released = append(released, "path"); cancel() }, nil
 					}
 				}
 				s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
@@ -1540,7 +1540,7 @@ func TestPathAdmission(t *testing.T) {
 					return scope, func() { activated++ }, func() { cancel(); done() }, nil
 				}
 				if mode != "legacy" {
-					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(parent context.Context, peer protocol.DeviceID, path ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						if peer != id || path != want {
 							t.Errorf("got %v %v, want %v %v", peer, path, id, want)
 						}
@@ -1549,13 +1549,13 @@ func TestPathAdmission(t *testing.T) {
 						done := func() { cancel(); releases = append(releases, "path") }
 						switch mode {
 						case "deny":
-							return scope, done, errors.New("path denied")
+							return scope, nil, done, errors.New("path denied")
 						case "nil":
-							return nil, done, nil
+							return nil, nil, done, nil
 						case "canceled":
 							cancel()
 						}
-						return scope, done, nil
+						return scope, nil, done, nil
 					}
 				}
 				go s.handleHellos(ctx)
@@ -1656,9 +1656,9 @@ func TestDialPathSelection(t *testing.T) {
 						}
 						return path.Evidence == PathDirect
 					}
-					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, func(), error) {
+					s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
 						t.Error("reserved a connection before Hello")
-						return nil, nil, context.Canceled
+						return nil, nil, nil, context.Canceled
 					}
 				}
 
@@ -1693,7 +1693,7 @@ func TestDialPathSelection(t *testing.T) {
 					targets = append(targets, alt)
 				}
 				s.setConnectionStatus(first.addr, nil)
-				got, ok := s.dialParallel(ctx, id, targets, semaphore.New(2))
+				got, ok := s.dialParallel(ctx, id, targets, semaphore.New(2), nil)
 				if ok {
 					defer got.Close()
 				}
@@ -1721,4 +1721,990 @@ func TestDialPathSelection(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPathGuardRefreshAtCommit(t *testing.T) {
+	for _, mode := range []string{"allow", "deny", "changedAgain", "quiesce", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("refresh"))
+				s, model := newPathTestService(t, id)
+				var current atomic.Bool
+				current.Store(true)
+				resume := make(chan struct{})
+				admissions, releases, reads := 0, 0, 0
+				var revoke context.CancelFunc
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admissions++
+					scope, cancel := context.WithCancel(parent)
+					revoke = cancel
+					guard := &protocol.PathGuard{Current: current.Load, Refresh: func() bool {
+						reads++
+						if !s.admissionMu.TryLock() {
+							t.Error("refresh under admission lock")
+						} else {
+							s.admissionMu.Unlock()
+						}
+						if !s.connectionsMut.TryLock() {
+							t.Error("refresh under tracker lock")
+						} else {
+							s.connectionsMut.Unlock()
+						}
+						<-resume
+						current.Store(mode != "changedAgain" && mode != "deny")
+						return mode != "deny"
+					}}
+					return scope, guard, func() { releases++; cancel() }, nil
+				}
+				go s.handleHellos(ctx)
+				gate := heldUpgradeOptions{s.cfg, make(chan struct{}), make(chan struct{})}
+				s.cfg = gate
+				s.hellos <- pathTestHello(t, id, "refresh", 20)
+				<-gate.entered
+				current.Store(false)
+				close(gate.resume)
+				synctest.Wait()
+				if reads != 1 || len(model.added) != 0 || releases != 0 {
+					t.Fatal("refresh not pending", reads, releases)
+				}
+				if mode == "quiesce" {
+					if err := s.Quiesce(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "cancel" {
+					revoke()
+				}
+				close(resume)
+				synctest.Wait()
+				want := 0
+				if mode == "allow" {
+					want = 1
+				}
+				if reads != 1 || admissions != 1 || len(model.added) != want || s.numConnectionsForDevice(id) != want || releases != 1-want {
+					t.Fatal("incorrect commit", reads, admissions, len(model.added), releases)
+				}
+				stop()
+				synctest.Wait()
+				if releases != 1 || s.numConnectionsForDevice(id) != 0 {
+					t.Fatal("leak or double release", releases)
+				}
+			})
+		})
+	}
+}
+
+func TestPathGuardRefreshDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		id := protocol.NewDeviceID([]byte("drain"))
+		s, model := newPathTestService(t, id)
+		var current atomic.Bool
+		current.Store(true)
+		entered, resume := make(chan struct{}), make(chan struct{})
+		var g *protocol.PathGuard
+		releases := 0
+		s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+			g = &protocol.PathGuard{Current: current.Load, Refresh: func() bool {
+				current.Store(true)
+				close(entered)
+				<-resume
+				return true
+			}}
+			return parent, g, func() { releases++ }, nil
+		}
+		go s.handleHellos(ctx)
+		hello := pathTestHello(t, id, "drain", 20)
+		s.hellos <- hello
+		conn := <-model.added
+		conn.Start()
+		synctest.Wait()
+		current.Store(false)
+		conn.ClusterConfig(&protocol.ClusterConfig{}, nil)
+		<-entered
+		// The reader closes independently of the writer doing the slow check.
+		hello.c.Close()
+		<-conn.Closed()
+		for g.Valid() {
+			runtime.Gosched()
+		}
+		if releases != 0 || s.numConnectionsForDevice(id) != 1 {
+			t.Error("released while refreshing")
+		}
+		close(resume)
+		synctest.Wait()
+		if releases != 1 || s.numConnectionsForDevice(id) != 0 {
+			t.Error("release incomplete", releases)
+		}
+	})
+}
+
+func TestPathGuardStaleWANWinner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var current atomic.Bool
+		current.Store(true)
+		a := &wanLimitTestConnection{id: "preferred", priority: 30, started: make(chan struct{}), done: make(chan struct{})}
+		b := &wanLimitTestConnection{id: "backup", priority: 40, started: make(chan struct{}), done: make(chan struct{})}
+		defer close(a.done)
+		defer close(b.done)
+		s := &service{}
+		s.options.SingleWANConnection = func() bool { return true }
+		g := &protocol.PathGuard{Current: current.Load, Refresh: func() bool { t.Error("tracker invoked refresh"); return false }}
+		s.connections = map[protocol.DeviceID][]trackedConnection{protocol.EmptyDeviceID: {
+			{Connection: a, guard: g},
+			{Connection: revokeOnPriority{b, func() { current.Store(false) }}},
+		}}
+		go s.runWANLimit(ctx, make(chan time.Time))
+		synctest.Wait()
+		n, _, wan, _ := s.admissionConnections(protocol.EmptyDeviceID, true)
+		if current.Load() || n != 1 || wan != 1 || s.numConnectionsForDevice(protocol.EmptyDeviceID) != 2 {
+			t.Error("stale eligibility or accounting", n, wan)
+		}
+		select {
+		case <-b.started:
+			t.Error("stale winner evicted alternative")
+		default:
+		}
+	})
+}
+
+// No interval with a valid guard and live private admission at the
+// attachment boundary. Pause just before the guard's atomic load.
+func TestPathGuardRelayAtCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		id := protocol.NewDeviceID([]byte("relay attachment"))
+		s, model := newPathTestService(t, id)
+		var current, pause atomic.Bool
+		current.Store(true)
+		entered, resume := make(chan struct{}), make(chan struct{})
+		guard := &protocol.PathGuard{Current: func() bool {
+			if pause.CompareAndSwap(true, false) {
+				close(entered)
+				<-resume
+			}
+			return current.Load()
+		}, Refresh: func() bool { current.Store(true); return true }}
+		var cancelRelay context.CancelFunc
+		var activated, released atomic.Int32
+		s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+			return parent, guard, nil, nil
+		}
+		s.options.PrivateAdmit = func(parent context.Context, _ protocol.DeviceID, _ string) (context.Context, func(), func(), error) {
+			scope, cancel := context.WithCancel(parent)
+			cancelRelay = cancel
+			return scope, func() { activated.Add(1) }, func() { released.Add(1); cancel() }, nil
+		}
+		gate := heldUpgradeOptions{s.cfg, make(chan struct{}), make(chan struct{})}
+		s.cfg = gate
+		go s.handleHellos(ctx)
+		h := pathTestHello(t, id, "relay", 50)
+		h.c.connType, h.c.privateRelay = connTypeRelayClient, "relay://test"
+		s.hellos <- h
+		<-gate.entered
+		current.Store(false)
+		pause.Store(true)
+		close(gate.resume)
+		<-entered
+		cancelRelay()
+		// Host watcher updates the cached SCM observation independently of
+		// the private relay's irrevocably canceled child scope.
+		current.Store(true)
+		close(resume)
+		synctest.Wait()
+		if len(model.added) != 0 {
+			t.Errorf("admitted canceled relay: model=%d activated=%d released=%d", len(model.added), activated.Load(), released.Load())
+		}
+		if activated.Load() != 0 || released.Load() != 1 || s.numConnectionsForDevice(id) != 0 {
+			t.Fatal("unexpected lifecycle")
+		}
+	})
+}
+
+func TestPathGuardRouteChangeCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		target                  int
+		wan, upgrade, unguarded bool
+	}{
+		{name: "singleWAN", target: 3, wan: true},
+		{name: "targetOne", target: 1},
+		{name: "fullLAN", target: 3},
+		{name: "upgrade", target: 3, wan: true, upgrade: true},
+		{name: "optionalGuard", target: 1, unguarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte(tc.name))
+				s, model := newPathTestService(t, id)
+				singleWAN := true
+				s.options.SingleWANConnection = func() bool { return singleWAN }
+				var current atomic.Bool
+				current.Store(true)
+				n := tc.target
+				if tc.wan {
+					n = 1
+				}
+				var admitted int
+				var released atomic.Int32
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admitted++
+					guard := &protocol.PathGuard{Current: current.Load}
+					if admitted > n {
+						if tc.unguarded {
+							guard = nil
+						}
+						// Restore the old route and the WAN limit during admission.
+						singleWAN = true
+						current.Store(true)
+					}
+					return parent, guard, func() { released.Add(1) }, nil
+				}
+				go s.handleHellos(ctx)
+				next := pathTestHello(t, id, "new", 50)
+				next.c.isLocal = !tc.wan
+				if tc.upgrade {
+					next.c.priority = 10
+				}
+				// The new Hello started before the final slot was filled.
+				if err := s.connectionCheckEarly(id, next.c); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < n; i++ {
+					old := pathTestHello(t, id, fmt.Sprint(i), 50)
+					old.c.isLocal, old.hello.NumConnections = !tc.wan, tc.target
+					s.hellos <- old
+					<-model.added
+				}
+				synctest.Wait()
+				current.Store(false)
+				if count, _, _, _ := s.admissionConnections(id, true); count != 0 {
+					t.Fatal("stale links still eligible", count)
+				}
+				err := s.connectionCheckEarly(id, next.c)
+				if tc.upgrade && err != nil || !tc.upgrade && !errors.Is(err, errDeviceAlreadyConnected) {
+					t.Error("incorrect reservation during refresh", err)
+				}
+				// Pass the WAN prefilter to exercise the commit independently.
+				singleWAN = false
+				s.hellos <- next
+				synctest.Wait()
+				if admitted != n+1 || released.Load() != 1 || s.numConnectionsForDevice(id) != n || s.wantConnectionsForDevice(id) != tc.target || (len(model.added) == 1) != tc.upgrade {
+					t.Errorf("admitted=%d released=%d tracked=%d target=%d new=%d", admitted, released.Load(), s.numConnectionsForDevice(id), s.wantConnectionsForDevice(id), len(model.added))
+				}
+				stop()
+				synctest.Wait()
+				if int(released.Load()) != admitted || s.numConnectionsForDevice(id) != 0 {
+					t.Error("incomplete drain", released.Load(), admitted)
+				}
+			})
+		})
+	}
+}
+
+// The first upgrade is registered but the displaced connection is still
+// writing its Close frame. It must not justify another identical upgrade.
+func TestPathGuardUpgradeDrain(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				id := protocol.NewDeviceID([]byte("draining upgrade"))
+				s, model := newPathTestService(t, id)
+				s.options.SingleWANConnection = func() bool { return true }
+				var oldCurrent atomic.Bool
+				oldCurrent.Store(true)
+				var admitted int
+				var released atomic.Int32
+				s.options.AdmitPath = func(parent context.Context, _ protocol.DeviceID, _ ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					admitted++
+					current := func() bool { return true }
+					if admitted == 1 {
+						current = oldCurrent.Load
+					}
+					return parent, &protocol.PathGuard{Current: current}, func() { released.Add(1) }, nil
+				}
+				go s.handleHellos(ctx)
+				hello := func(name string, priority int) *connWithHello {
+					h := pathTestHello(t, id, name, priority)
+					h.c.isLocal = local
+					if local {
+						h.hello.NumConnections = 1
+					}
+					return h
+				}
+				old := hello("old", 20)
+				s.hellos <- old
+				conn := <-model.added
+				conn.Start() // The other end of the pipe never reads.
+				synctest.Wait()
+				oldCurrent.Store(false)
+				a, b := hello("a", 10), hello("b", 10)
+				if err := s.connectionCheckEarly(id, b.c); err != nil {
+					t.Fatal("real upgrade rejected", err)
+				}
+				s.hellos <- a
+				<-model.added
+				synctest.Wait()
+				if s.numConnectionsForDevice(id) != 2 || released.Load() != 0 {
+					t.Fatal("old connection did not retain its reservation")
+				}
+				if err := s.connectionCheckEarly(id, b.c); !errors.Is(err, errDeviceAlreadyConnected) {
+					t.Error("draining link justified duplicate upgrade", err)
+				}
+				s.hellos <- b // The pre-Hello check could also have run before A.
+				// Wait for the serialized Hello decision, not a second Close
+				// that may be joining the blocked send through sync.Once.
+				barrier := pathTestHello(t, id, "barrier", 0)
+				barrier.err = context.Canceled
+				s.hellos <- barrier
+				old.c.Close()
+				synctest.Wait()
+				if len(model.added) != 0 || s.numConnectionsForDevice(id) != 1 || int(released.Load()) != admitted-1 {
+					t.Errorf("duplicate after drain: new=%d tracked=%d released=%d/%d", len(model.added), s.numConnectionsForDevice(id), released.Load(), admitted)
+				}
+				stop()
+				synctest.Wait()
+				if int(released.Load()) != admitted || s.numConnectionsForDevice(id) != 0 {
+					t.Error("incomplete drain", released.Load(), admitted)
+				}
+			})
+		})
+	}
+}
+
+// Without AdmitPath the standalone prefilter still considers the worst
+// link during an overlapping upgrade, until that link actually closes.
+func TestPathGuardStandaloneAdmission(t *testing.T) {
+	id := protocol.NewDeviceID([]byte("standalone"))
+	s, _ := newPathTestService(t, id)
+	s.wantConnections = map[protocol.DeviceID]int{id: 1}
+	s.connections = map[protocol.DeviceID][]trackedConnection{id: testTrackedConnections(
+		nativePolicyConnection{local: true, priority: 20},
+		nativePolicyConnection{local: true, priority: 10},
+	)}
+	next := internalConn{isLocal: true, priority: 10}
+	if err := s.connectionCheckEarly(id, next); err != nil {
+		t.Fatal("standalone upgrade prefilter changed", err)
+	}
+	s.connections[id] = s.connections[id][1:]
+	if err := s.connectionCheckEarly(id, next); !errors.Is(err, errDeviceAlreadyConnected) {
+		t.Fatal("standalone limit after close", err)
+	}
+}
+
+// Hold the better TCP upgrade until a parallel relay could win. A QUIC
+// link waiting for revalidation may still keep the single WAN slot.
+func TestPathGuardPrivateRelayDialPriority(t *testing.T) {
+	for _, state := range []string{"current", "pending", "revoked", "closed"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.lanChecker = &lanChecker{cfg: s.cfg}
+				s.options.SingleWANConnection = func() bool { return true }
+				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) {
+					return []string{"tcp://192.0.2.1:22000", "private-relay://192.0.2.2:22067"}, nil
+				}
+				s.options.AdmitPath = func(context.Context, protocol.DeviceID, ConnectionPath) (context.Context, *protocol.PathGuard, func(), error) {
+					t.Error("unexpected post-Hello admission")
+					return nil, nil, nil, context.Canceled
+				}
+				old := &wanLimitTestConnection{priority: 40, done: make(chan struct{})}
+				revoked := make(chan struct{})
+				current := state == "current"
+				guard := &protocol.PathGuard{Current: func() bool { return current }, Refresh: func() bool { current = true; return true }}
+				want := connTypeTCPClient
+				switch state {
+				case "revoked":
+					close(revoked)
+					want = connTypeRelayClient
+				case "closed":
+					close(old.done)
+					want = connTypeRelayClient
+				}
+				s.connections = map[protocol.DeviceID][]trackedConnection{id: {{Connection: old, guard: guard, pathDone: revoked}}}
+				s.wantConnections = map[protocol.DeviceID]int{id: 3}
+				peer, _ := s.cfg.Device(id)
+				targets, _ := s.resolveDialTargets(t.Context(), time.Now(), s.cfg.RawCopy(), peer, make(nextDialRegistry), false, worstDialerPriority, true)
+				resume := make(chan struct{})
+				for i, target := range targets {
+					left, right := net.Pipe()
+					t.Cleanup(func() { left.Close(); right.Close() })
+					targets[i].dialer = &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						kind := connTypeRelayClient
+						if target.uri.Scheme == "tcp" {
+							kind = connTypeTCPClient
+							<-resume
+						}
+						return newInternalConn(admissionIdentityConn{left, cert, func() {}}, kind, false, target.priority), nil
+					}}
+				}
+				result := make(chan internalConn, 1)
+				go func() {
+					winner, ok := s.dialParallel(t.Context(), id, targets, semaphore.New(4), nil)
+					if !ok {
+						t.Error("no winner")
+					}
+					result <- winner
+				}()
+				synctest.Wait()
+				if state == "pending" && !guard.Recheck() {
+					t.Error("old path did not recover")
+				}
+				close(resume)
+				winner := <-result
+				synctest.Wait()
+				if winner.tlsConn == nil {
+					t.Fatal("missing transport")
+				}
+				defer winner.Close()
+				if err := s.connectionCheckEarly(id, winner); err != nil || winner.connType != want {
+					t.Errorf("winner=%v pre-Hello=%v, want %v", winner.connType, err, want)
+				}
+			})
+		})
+	}
+}
+
+// Supply the transport result directly so timing tests do not depend on
+// the kernel delivering both SYNs in the same scheduling window.
+func TestTCPRetryTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		now                     time.Duration
+		initial, force, expired bool
+	}{
+		{"regular", 10 * time.Second, false, false, false},
+		{"startup", 5 * time.Second, true, false, false},
+		{"forced", time.Second, false, true, false},
+		{"expired", 16 * time.Second, false, false, true},
+	} {
+		for _, larger := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/larger=%t", tc.name, larger), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					id := protocol.DeviceID{1, 2, 3, 4, 5, 6, 7, 8, 2}
+					s, _ := newPathTestService(t, id)
+					s.connectionStatusHandler = newConnectionStatusHandler()
+					s.lanChecker = &lanChecker{cfg: s.cfg}
+					s.myID = id
+					s.myID[8] = 1
+					offset := 200 * time.Millisecond
+					if larger {
+						s.myID[8] = 3
+						offset = 400 * time.Millisecond
+					}
+					peer, _ := s.cfg.Device(id)
+					const addr = "tcp://127.0.0.1:22001"
+					s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) { return []string{addr}, nil }
+					reg := make(nextDialRegistry)
+					start := time.Now()
+					var at []time.Duration
+					s.options.BeforeDial = func(ctx context.Context, _ protocol.DeviceID, _ string, _ bool) (context.Context, func(), error) {
+						at = append(at, time.Since(start))
+						return ctx, func() {}, nil
+					}
+					run := func(initial bool, err error) {
+						tgts, _ := s.resolveDialTargets(t.Context(), time.Now(), s.cfg.RawCopy(), peer, reg, initial, worstDialerPriority, false)
+						if len(tgts) != 1 {
+							t.Fatalf("unexpected targets: %d", len(tgts))
+						}
+						tgts[0].dialer = &admissionTestDialer{dial: func(context.Context) (internalConn, error) { return internalConn{}, err }}
+						idle := make(chan struct{})
+						close(idle)
+						s.dialWithHintUpdates(t.Context(), dialQueueEntry{id: id, targets: tgts}, nil, reg, semaphore.New(1), idle, func(int) bool { return true })
+					}
+					run(false, reusedTCPHandshakeError{io.ErrUnexpectedEOF})
+					reg.set(id, addr, start.Add(10*time.Second))
+					if tc.expired {
+						time.Sleep(11 * time.Second)
+						if reg.sleepDurationAndCleanup(time.Now()) != 0 {
+							t.Fatal("expected expired address")
+						}
+					}
+					time.Sleep(tc.now - time.Since(start))
+					if tc.force {
+						reg.redialDevice(id, time.Now())
+					}
+					run(tc.initial, io.EOF)
+					time.Sleep(time.Second)
+					run(true, io.EOF)
+					if len(at) != 3 || at[0] != 0 || at[1] != tc.now+offset || at[2] != at[1]+time.Second {
+						t.Fatalf("admissions %v, want one offset %v after %v", at, offset, tc.now)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestTCPRetryInterruption(t *testing.T) {
+	for _, mode := range []string{"cancel", "quiesce", "hints", "policy", "winner", "late"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.networkCtx, s.networkCancel = context.WithCancel(t.Context())
+				defer s.networkCancel()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				changed := make(chan struct{})
+				ctx, stop := cancelOnHintsChanged(ctx, changed)
+				defer stop()
+				sem := semaphore.New(3)
+				r := nextDialRegistry{id: {tcpRetry: map[string]bool{"tcp://a": true, "tcp://b": true}}}
+				var admissions, releases, checks atomic.Int32
+				allowed := atomic.Bool{}
+				allowed.Store(true)
+				s.options.BeforeDial = func(ctx context.Context, _ protocol.DeviceID, a string, _ bool) (context.Context, func(), error) {
+					if a == "tcp://a" || a == "tcp://b" {
+						admissions.Add(1)
+						if !allowed.Load() {
+							return nil, func() { releases.Add(1) }, errors.New("policy denied")
+						}
+					}
+					return ctx, func() {}, nil
+				}
+				delayed := func(a string) dialTarget {
+					return dialTarget{deviceID: id, addr: a, dialer: &admissionTestDialer{dial: func(context.Context) (internalConn, error) { checks.Add(1); return internalConn{}, io.EOF }}}
+				}
+				targets := []dialTarget{delayed("tcp://a"), delayed("tcp://b")}
+				release := make(chan struct{})
+				if mode == "winner" || mode == "late" {
+					left, right := net.Pipe()
+					defer right.Close()
+					targets = append(targets, dialTarget{deviceID: id, addr: "quic://c", dialer: &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						<-release
+						return newInternalConn(admissionIdentityConn{left, cert, func() {}}, connTypeQUICClient, false, 1), nil
+					}}})
+				}
+				late := make(chan struct{})
+				if mode == "late" {
+					targets = append(targets, dialTarget{deviceID: id, addr: "tcp://late", dialer: &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+						<-late
+						return internalConn{}, reusedTCPHandshakeError{io.EOF}
+					}}})
+				}
+				start := time.Now()
+				done := make(chan bool, 1)
+				go func() {
+					c, ok := s.dialParallel(ctx, id, targets, sem, r)
+					if ok {
+						c.Close()
+					}
+					done <- ok
+				}()
+				synctest.Wait()
+				if n := sem.Available(); n != 5-len(targets) || admissions.Load() != 0 {
+					t.Fatalf("reservation while waiting: %d available, %d admissions", n, admissions.Load())
+				}
+				switch mode {
+				case "cancel":
+					cancel()
+				case "hints":
+					close(changed)
+				case "quiesce":
+					if err := s.Quiesce(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				case "policy":
+					allowed.Store(false)
+				default:
+					close(release)
+				}
+				won := <-done
+				if won != (mode == "winner" || mode == "late") {
+					t.Fatal("unexpected winner", won)
+				}
+				if mode == "policy" {
+					if time.Since(start) != 200*time.Millisecond || admissions.Load() != 2 || releases.Load() != 2 {
+						t.Fatal("shared delay or admission release", time.Since(start), admissions.Load(), releases.Load())
+					}
+				} else if time.Since(start) != 0 || admissions.Load() != 0 {
+					t.Fatal("delayed cancel or winner", time.Since(start), admissions.Load())
+				}
+				close(late)
+				synctest.Wait()
+				if r[id].tcpRetry["tcp://late"] || sem.Available() != 3 || checks.Load() != 0 {
+					t.Fatal("late feedback, quota leak or unauthorized dial")
+				}
+			})
+		})
+	}
+}
+
+func TestTCPRetryCleanup(t *testing.T) {
+	id := protocol.NewDeviceID([]byte("peer"))
+	start := time.Now()
+	r := make(nextDialRegistry)
+	for i := 0; i < dialCoolDownMaxAttempts; i++ {
+		r.redialDevice(id, start)
+	}
+	r.set(id, "tcp://a", start.Add(10*time.Second))
+	d := r[id]
+	d.tcpRetry = map[string]bool{"tcp://a": true}
+	r[id] = d
+	r.redialDevice(id, start.Add(time.Second))
+	if r.get(id, "tcp://a").IsZero() || !r[id].tcpRetry["tcp://a"] {
+		t.Fatal("cooldown bypassed")
+	}
+	r.redialDevice(id, start.Add(dialCoolDownDelay+time.Second))
+	if !r.get(id, "tcp://a").IsZero() || !r[id].tcpRetry["tcp://a"] {
+		t.Fatal("forced retry lost offset")
+	}
+	r.sleepDurationAndCleanup(start.Add(dialCoolDownDelay + time.Second))
+	if len(r) != 0 {
+		t.Fatal("retained missing address")
+	}
+}
+
+func TestTCPRetryBlockedQuota(t *testing.T) {
+	for _, mode := range []string{"cancel", "quiesce"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := protocol.NewDeviceID([]byte("peer"))
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.networkCtx, s.networkCancel = context.WithCancel(t.Context())
+				defer s.networkCancel()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sem := semaphore.New(1)
+				sem.Take(1)
+				r := nextDialRegistry{id: {tcpRetry: map[string]bool{"tcp://a": true}}}
+				d := &admissionTestDialer{}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.dialParallel(ctx, id, []dialTarget{{deviceID: id, addr: "tcp://a", dialer: d}}, sem, r)
+				}()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if mode == "cancel" {
+					cancel()
+				} else if err := s.Quiesce(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Error("stalled on another device's quota after " + mode)
+				}
+				sem.Give(1)
+				<-done
+				if sem.Available() != 1 || d.calls != 0 {
+					t.Fatal("quota or dial after stop")
+				}
+			})
+		})
+	}
+}
+
+// A TLS winner may still fail at Hello. The next round must let the
+// skipped addresses compete without another offset.
+func TestTCPRetryWinner(t *testing.T) {
+	for _, quota := range []bool{false, true} {
+		t.Run(fmt.Sprintf("busy=%t", quota), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cert := &x509.Certificate{Raw: []byte("peer")}
+				id := protocol.NewDeviceID(cert.Raw)
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				left, right := net.Pipe()
+				defer right.Close()
+				defer left.Close()
+				after := 50 * time.Millisecond
+				if quota {
+					after = 250 * time.Millisecond
+				}
+				fast := &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+					time.Sleep(after)
+					return newInternalConn(admissionIdentityConn{left, cert, func() {}}, connTypeTCPClient, true, 10), nil
+				}}
+				targets := []dialTarget{{deviceID: id, addr: "tcp://first", dialer: fast}}
+				retry := map[string]bool{"tcp://a": true, "tcp://b": true, "tcp://other": true}
+				r := nextDialRegistry{id: {tcpRetry: retry}}
+				var attempts atomic.Int32
+				for _, addr := range []string{"tcp://a", "tcp://b"} {
+					targets = append(targets, dialTarget{deviceID: id, addr: addr, dialer: &admissionTestDialer{dial: func(ctx context.Context) (internalConn, error) {
+						attempts.Add(1)
+						select {
+						case <-ctx.Done():
+							return internalConn{}, ctx.Err()
+						case <-time.After(10 * time.Second):
+							return internalConn{}, io.EOF
+						}
+					}}})
+				}
+				sem := semaphore.New(3)
+				start := time.Now()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan bool, 1)
+				go func() {
+					c, ok := s.dialParallel(ctx, id, targets, sem, r)
+					cancel()
+					if ok {
+						c.Close()
+					}
+					done <- ok
+				}()
+				if quota {
+					time.Sleep(100 * time.Millisecond)
+					sem.Take(2) // Other peers use the spare slots during the offset.
+				}
+				if !<-done {
+					t.Fatal("lost winner")
+				}
+				if quota {
+					sem.Give(2)
+				}
+				synctest.Wait()
+				if elapsed := time.Since(start); elapsed != after || attempts.Load() != 0 || sem.Available() != 3 {
+					t.Errorf("winner after %v, extra attempts %d, free slots %d", elapsed, attempts.Load(), sem.Available())
+				}
+				if len(retry) != 1 || !retry["tcp://other"] {
+					t.Errorf("unexpected pending offsets %v", retry)
+				}
+			})
+		})
+	}
+}
+
+func TestTCPRetryHintChange(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := protocol.DeviceID{2}
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.lanChecker = &lanChecker{cfg: s.cfg}
+				const addr = "tcp://127.0.0.1:22000"
+				const other = "tcp://127.0.0.1:22001"
+				const wan = "tcp://192.0.2.1:22000"
+				const fallback = "tcp://192.0.2.2:22000"
+				s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) {
+					return []string{addr, other, wan, fallback}, nil
+				}
+				peer, _ := s.cfg.Device(id)
+				r := nextDialRegistry{id: {nextDial: map[string]time.Time{}, tcpRetry: map[string]bool{addr: true, wan: true}}}
+				// The lower priority group contains both a staggered and an ordinary address.
+				prior := time.Now().Add(-time.Second)
+				r.set(id, fallback, prior)
+				resolve := func() []dialTarget {
+					ts, _ := s.resolveDialTargets(t.Context(), time.Now(), s.cfg.RawCopy(), peer, r, false, worstDialerPriority, false)
+					return ts
+				}
+				ts := resolve()
+				if len(ts) != 4 || ts[2].priority <= ts[0].priority || ts[3].priority != ts[2].priority {
+					t.Fatal("missing targets")
+				}
+				pending, tried := &admissionTestDialer{}, &admissionTestDialer{}
+				later, ordinary := &admissionTestDialer{}, &admissionTestDialer{}
+				ts[0].dialer, ts[1].dialer, ts[2].dialer, ts[3].dialer = pending, tried, later, ordinary
+				if busy {
+					// Failure in a completed group creates a new offset, but its
+					// actual attempt must still count towards backoff.
+					ts[1].priority = ts[0].priority - 1
+					tried.dial = func(context.Context) (internalConn, error) { return internalConn{}, reusedTCPHandshakeError{io.EOF} }
+				}
+				deadline := r.get(id, other)
+				sem := semaphore.New(1)
+				changed := make(chan struct{})
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.dialWithHintUpdates(t.Context(), dialQueueEntry{id: id, targets: ts}, changed, r, sem, nil, func(delta int) bool { return delta < 0 })
+				}()
+				synctest.Wait()
+				if busy {
+					sem.Take(1)
+					time.Sleep(time.Second)
+				}
+				close(changed)
+				<-done
+				if busy {
+					sem.Give(1)
+				}
+				if got := r.get(id, fallback); !got.Equal(prior) || ordinary.calls != 0 {
+					t.Fatalf("unattempted fallback: calls %d, deadline %v, want %v", ordinary.calls, got, prior)
+				}
+				ts = resolve()
+				if pending.calls != 0 || tried.calls != 1 || later.calls != 0 || !r.get(id, other).Equal(deadline) || r[id].tcpRetry[other] != busy {
+					t.Fatalf("calls %d/%d/%d, previously attempted address has deadline %v", pending.calls, tried.calls, later.calls, r.get(id, other))
+				}
+				if len(ts) != 3 || ts[0].addr != addr || ts[1].addr != wan || ts[2].addr != fallback || !r[id].tcpRetry[addr] || !r[id].tcpRetry[wan] {
+					t.Fatalf("re-resolved %d targets, pending offsets %v", len(ts), r[id].tcpRetry)
+				}
+				ts[0].dialer, ts[1].dialer, ts[2].dialer = pending, later, ordinary
+				start := time.Now()
+				s.dialParallel(t.Context(), id, ts, sem, r)
+				if pending.calls != 1 || later.calls != 1 || ordinary.calls != 1 || time.Since(start) != 400*time.Millisecond || r[id].tcpRetry[addr] || r[id].tcpRetry[wan] {
+					t.Fatal("lost or repeated offset")
+				}
+			})
+		})
+	}
+}
+
+func TestTCPRetryConfiguration(t *testing.T) {
+	for _, mode := range []string{"pause", "remove", "network", "replace", "private", "shared", "steady"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := protocol.DeviceID{2}
+				s, _ := newPathTestService(t, id)
+				s.connectionStatusHandler = newConnectionStatusHandler()
+				s.lanChecker = &lanChecker{cfg: s.cfg}
+				ctx, cancel := context.WithCancel(t.Context())
+				served := make(chan struct{})
+				go func() { defer close(served); _ = s.cfg.Serve(ctx) }()
+				defer func() { cancel(); <-served }()
+				const addr = "tcp://127.0.0.1:22000"
+				edit := func(change func(*config.DeviceConfiguration)) {
+					w, err := s.cfg.Modify(func(c *config.Configuration) { _, i, _ := c.Device(id); change(&c.Devices[i]) })
+					if err != nil {
+						t.Fatal(err)
+					}
+					w.Wait()
+				}
+				if mode == "private" || mode == "shared" {
+					s.options.Lookup = func(context.Context, protocol.DeviceID) ([]string, error) { return []string{addr}, nil }
+				}
+				if mode != "private" {
+					edit(func(d *config.DeviceConfiguration) { d.Addresses = []string{addr} })
+				}
+				r := nextDialRegistry{id: {nextDial: map[string]time.Time{}, tcpRetry: map[string]bool{addr: true}}}
+				peer, _ := s.cfg.Device(id)
+				ts, _ := s.resolveDialTargets(ctx, time.Now(), s.cfg.RawCopy(), peer, r, false, worstDialerPriority, false)
+				if len(ts) != 1 {
+					t.Fatal(len(ts))
+				}
+				tcp, lower := &admissionTestDialer{}, &admissionTestDialer{}
+				ts[0].dialer = tcp
+				if mode == "pause" || mode == "remove" {
+					ts = append(ts, dialTarget{deviceID: id, addr: "quic://127.0.0.1:22000", priority: ts[0].priority + 1, dialer: lower})
+				}
+				sem := semaphore.New(1)
+				done := make(chan struct{})
+				go func() { defer close(done); s.dialParallel(ctx, id, ts, sem, r) }()
+				time.Sleep(100 * time.Millisecond)
+				switch mode {
+				case "pause":
+					edit(func(d *config.DeviceConfiguration) { d.Paused = true })
+				case "remove":
+					w, err := s.cfg.RemoveDevice(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					w.Wait()
+				case "network":
+					edit(func(d *config.DeviceConfiguration) { d.AllowedNetworks = []string{"192.0.2.0/24"} })
+				case "replace", "private", "shared":
+					edit(func(d *config.DeviceConfiguration) { d.Addresses = []string{"tcp://127.0.0.1:22001"} })
+				}
+				<-done
+				want := 0
+				if mode == "steady" || mode == "private" {
+					want = 1
+				}
+				if mode == "shared" {
+					// The static address was withdrawn. Require a fresh lookup before
+					// letting the private source alone supply the same destination.
+					current, _ := s.cfg.Device(id)
+					fresh, _ := s.resolveDialTargets(ctx, time.Now(), s.cfg.RawCopy(), current, r, false, worstDialerPriority, false)
+					if len(fresh) != 2 || fresh[1].addr != addr {
+						t.Errorf("private candidate unavailable after static withdrawal, got %d", len(fresh))
+					}
+				}
+				if tcp.calls != want || lower.calls != 0 || sem.Available() != 1 {
+					t.Fatalf("TCP %d, lower priority %d, free slots %d", tcp.calls, lower.calls, sem.Available())
+				}
+			})
+		})
+	}
+}
+
+func TestTCPRetryCooldown(t *testing.T) {
+	id := protocol.DeviceID{2}
+	const addr = "tcp://a"
+	for _, n := range []int{1, dialCoolDownMaxAttempts} {
+		r := make(nextDialRegistry)
+		start := time.Now()
+		for range n {
+			r.redialDevice(id, start)
+		}
+		expiry := start.Add(dialCoolDownInterval)
+		if n == dialCoolDownMaxAttempts {
+			expiry = start.Add(dialCoolDownDelay)
+		}
+		r.set(id, addr, expiry)
+		d := r[id]
+		d.tcpRetry = map[string]bool{addr: true}
+		r[id] = d
+		now := expiry.Add(time.Second)
+		r.sleepDurationAndCleanup(now)
+		if !r[id].tcpRetry[addr] {
+			t.Fatal("lost pending offset")
+		}
+		for i := 0; i <= dialCoolDownMaxAttempts; i++ {
+			r.redialDevice(id, now)
+			if r.get(id, addr).IsZero() != (i < dialCoolDownMaxAttempts) {
+				t.Errorf("after %d old attempts, unexpected forced retry %d", n, i+1)
+			}
+			r.set(id, addr, now.Add(time.Minute))
+			delete(r[id].tcpRetry, addr)
+		}
+	}
+}
+
+// Quiesce seals the network without canceling the enclosing service.
+func TestTCPRetryLateWinner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cert := &x509.Certificate{Raw: []byte("peer")}
+		id := protocol.NewDeviceID(cert.Raw)
+		s, _ := newPathTestService(t, id)
+		s.connectionStatusHandler = newConnectionStatusHandler()
+		s.networkCtx, s.networkCancel = context.WithCancel(t.Context())
+		defer s.networkCancel()
+		left, right := net.Pipe()
+		defer left.Close()
+		defer right.Close()
+		finish := make(chan struct{})
+		fast := &admissionTestDialer{dial: func(context.Context) (internalConn, error) {
+			<-finish
+			return newInternalConn(admissionIdentityConn{left, cert, func() {}}, connTypeTCPClient, true, 10), nil
+		}}
+		delayed := &admissionTestDialer{}
+		targets := []dialTarget{{deviceID: id, addr: "tcp://first", dialer: fast}, {deviceID: id, addr: "tcp://later", dialer: delayed}}
+		r := nextDialRegistry{id: {tcpRetry: map[string]bool{"tcp://later": true}}}
+		sem := semaphore.New(1)
+		done := make(chan bool, 1)
+		go func() { _, won := s.dialParallel(t.Context(), id, targets, sem, r); done <- won }()
+		time.Sleep(time.Second)
+		if err := s.Quiesce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		close(finish)
+		if <-done || fast.calls != 1 || delayed.calls != 0 || sem.Available() != 1 {
+			t.Fatal("late winner or leaked slot")
+		}
+		_ = right.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := right.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("winner left open: %v", err)
+		}
+	})
 }

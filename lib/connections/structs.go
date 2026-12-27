@@ -302,11 +302,13 @@ func (o *onAddressesChangedNotifier) notifyAddresses(l ListenerAddresses) {
 }
 
 type dialTarget struct {
-	addr     string
-	dialer   genericDialer
-	priority int
-	uri      *url.URL
-	deviceID protocol.DeviceID
+	configured bool      // address was supplied by the device configuration
+	priorDial  time.Time // deadline before this round reserved the address
+	addr       string
+	dialer     genericDialer
+	priority   int
+	uri        *url.URL
+	deviceID   protocol.DeviceID
 }
 
 func (t dialTarget) Dial(ctx context.Context) (internalConn, error) {

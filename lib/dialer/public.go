@@ -125,7 +125,8 @@ func dialContextWithFallback(ctx context.Context, fallback proxy.ContextDialer, 
 		return conn, err
 	}
 
-	return dialTwicePreferFirst(ctx, proxyDialFudgeAddress, fallback.DialContext, "proxy", "fallback", network, addr)
+	conn, _, err := dialTwicePreferFirst(ctx, proxyDialFudgeAddress, fallback.DialContext, "proxy", "fallback", network, addr)
+	return conn, err
 }
 
 // DialContext dials via context and/or directly, depending on how it is configured.
@@ -135,42 +136,38 @@ func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	return dialContextWithFallback(ctx, proxy.Direct, network, addr)
 }
 
-// DialContextReusePort tries dialing via proxy if a proxy is configured, and falls back to
-// a direct connection reusing the port from the connections registry, if no proxy is defined, or connecting via proxy
-// fails. It also in parallel dials without reusing the port, just in case reusing the port affects routing decisions badly.
+// DialContextReusePortFunc adapts DialContextReusePort for HTTP transports.
 func DialContextReusePortFunc(registry *registry.Registry) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		// If proxy is configured, there is no point trying to reuse listen addresses.
-		if proxy.FromEnvironment() != proxy.Direct {
-			return DialContext(ctx, network, addr)
-		}
+		conn, _, err := DialContextReusePort(ctx, registry, network, addr)
+		return conn, err
+	}
+}
 
-		localAddrInterface := registry.Get(network, func(addr interface{}) bool {
+// DialContextReusePort reports whether the returned socket was dialed from
+// the registered listener. Proxy and ordinary fallback sockets never qualify.
+func DialContextReusePort(ctx context.Context, registry *registry.Registry, network, addr string) (net.Conn, bool, error) {
+	if proxy.FromEnvironment() == proxy.Direct {
+		local := registry.Get(network, func(addr any) bool {
 			return addr.(*net.TCPAddr).IP.IsUnspecified()
 		})
-		if localAddrInterface == nil {
-			// Nothing listening, nothing to reuse.
-			return DialContext(ctx, network, addr)
+		if local != nil {
+			laddr, ok := local.(*net.TCPAddr)
+			if !ok {
+				return nil, false, errUnexpectedInterfaceType
+			}
+			d := net.Dialer{Control: ReusePortControl, LocalAddr: laddr}
+			// Retain a non-reuse fallback for routing decisions affected by binding.
+			return dialTwicePreferFirst(ctx, d.DialContext, (&net.Dialer{}).DialContext, "reuse", "non-reuse", network, addr)
 		}
-
-		laddr, ok := localAddrInterface.(*net.TCPAddr)
-		if !ok {
-			return nil, errUnexpectedInterfaceType
-		}
-
-		// Dial twice, once reusing the listen address, another time not reusing it, just in case reusing the address
-		// influences routing and we fail to reach our destination.
-		dialer := net.Dialer{
-			Control:   ReusePortControl,
-			LocalAddr: laddr,
-		}
-		return dialTwicePreferFirst(ctx, dialer.DialContext, (&net.Dialer{}).DialContext, "reuse", "non-reuse", network, addr)
 	}
+	conn, err := DialContext(ctx, network, addr)
+	return conn, false, err
 }
 
 type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-func dialTwicePreferFirst(ctx context.Context, first, second dialFunc, firstName, secondName, network, address string) (net.Conn, error) {
+func dialTwicePreferFirst(ctx context.Context, first, second dialFunc, firstName, secondName, network, address string) (net.Conn, bool, error) {
 	// Delay second dial by some time.
 	sleep := time.Second
 	if deadline, ok := ctx.Deadline(); ok {
@@ -219,8 +216,8 @@ func dialTwicePreferFirst(ctx context.Context, first, second dialFunc, firstName
 				_ = secondConn.Close()
 			}
 		}()
-		return firstConn, firstErr
+		return firstConn, true, nil
 	}
 	<-secondDone
-	return secondConn, secondErr
+	return secondConn, false, secondErr
 }
