@@ -70,6 +70,7 @@ var (
 	errDeviceIgnored          = errors.New("device is ignored")
 	errConnLimitReached       = errors.New("connection limit reached")
 	errDevicePaused           = errors.New("device is paused")
+	errHintsChanged           = errors.New("dial hints changed")
 
 	// A connection is being closed to make space for better ones
 	errReplacingConnection = errors.New("replacing connection")
@@ -688,19 +689,19 @@ func cancelOnHintsChanged(ctx context.Context, changed <-chan struct{}) (context
 	if changed == nil {
 		return ctx, func() {}
 	}
-	child, cancel := context.WithCancel(ctx)
+	child, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	go func() {
 		defer close(done)
 		select {
 		case <-changed:
-			cancel()
+			cancel(errHintsChanged)
 		case <-child.Done():
 		case <-stop:
 		}
 	}()
-	return child, func() { close(stop); <-done; cancel() }
+	return child, func() { close(stop); <-done; cancel(nil) }
 }
 
 func (s *service) connect(ctx context.Context) error {
@@ -792,6 +793,10 @@ func (s *service) bestDialerPriority(cfg config.Configuration) int {
 		}
 	}
 	return bestDialerPriority
+}
+
+func (s *service) networkStopped() bool {
+	return s.networkCtx != nil && s.networkCtx.Err() != nil
 }
 
 func (s *service) dialDevices(ctx context.Context, now time.Time, cfg config.Configuration, bestDialerPriority int, nextDialAt nextDialRegistry, initial bool) (lookupPending bool) {
@@ -897,6 +902,10 @@ func (s *service) dialDevices(ctx context.Context, now time.Time, cfg config.Con
 		}
 		return true
 	}
+	var networkDone <-chan struct{}
+	if s.networkCtx != nil {
+		networkDone = s.networkCtx.Done()
+	}
 	dialWG := new(sync.WaitGroup)
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	// Each queued device owns its registry during the batch. Merge only after
@@ -930,18 +939,24 @@ func (s *service) dialDevices(ctx context.Context, now time.Time, cfg config.Con
 			if !ok {
 				return
 			}
+			delivered := false
 			numConnsMut.Lock()
-			if allowAdditional == 0 || numConns < allowAdditional {
+			if dialCtx.Err() == nil && !s.networkStopped() && (allowAdditional == 0 || numConns < allowAdditional) {
 				select {
 				case s.conns <- conn:
+					delivered = true
 					numConns++
 					if allowAdditional > 0 && numConns >= allowAdditional {
 						dialCancel()
 					}
 				case <-dialCtx.Done():
+				case <-networkDone:
 				}
 			}
 			numConnsMut.Unlock()
+			if !delivered {
+				conn.Close()
+			}
 		}(queue[i], registries[i])
 	}
 	return lookupPending
@@ -958,7 +973,7 @@ func (s *service) dialWithHintUpdates(ctx context.Context, entry dialQueueEntry,
 	}()
 	for ctx.Err() == nil {
 		attemptCtx, stop := cancelOnHintsChanged(ctx, changed)
-		conn, ok := s.dialParallel(attemptCtx, entry.id, entry.targets, sema)
+		conn, ok := s.dialParallel(attemptCtx, entry.id, entry.targets, sema, registry)
 		stop()
 		active = false
 		activity(-1)
@@ -1018,7 +1033,8 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
 	for _, addr := range addrs {
 		// Use both device and address, as you might have two devices connected
 		// to the same relay
-		if !initial && nextDialAt.get(deviceID, addr).After(now) {
+		prior := nextDialAt.get(deviceID, addr)
+		if !initial && prior.After(now) {
 			l.Debugf("Not dialing %s via %v as it's not time yet", deviceID.Short(), addr)
 			continue
 		}
@@ -1077,15 +1093,30 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
 		nextDialAt.set(deviceID, addr, now.Add(delay))
 
 		dialTargets = append(dialTargets, dialTarget{
-			addr:     addr,
-			dialer:   dialer,
-			priority: priority,
-			deviceID: deviceID,
-			uri:      uri,
+			configured: len(nextDialAt[deviceID].tcpRetry) > 0 && configuredAddress(deviceCfg, addr),
+			priorDial:  prior,
+			addr:       addr,
+			dialer:     dialer,
+			priority:   priority,
+			deviceID:   deviceID,
+			uri:        uri,
 		})
 	}
 
 	return dialTargets, lookupPending
+}
+
+func configuredAddress(dev config.DeviceConfiguration, addr string) bool {
+	return slices.ContainsFunc(dev.Addresses, func(a string) bool { return strings.TrimSpace(a) == addr })
+}
+
+// Only a configured address must remain in the static list. Discovery
+// and private hints supply their own candidates.
+func (t dialTarget) stillAllowed(dev config.DeviceConfiguration) bool {
+	if t.configured && !configuredAddress(dev, t.addr) {
+		return false
+	}
+	return len(dev.AllowedNetworks) == 0 || t.uri != nil && IsAllowedNetwork(t.uri.Host, dev.AllowedNetworks)
 }
 
 func (s *service) resolveDeviceAddrs(ctx context.Context, cfg config.DeviceConfiguration) ([]string, bool) {
@@ -1626,7 +1657,16 @@ func (s *service) privateRelayDialPriority(deviceID protocol.DeviceID, targets [
 	return priority
 }
 
-func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, dialTargets []dialTarget, parentSema *semaphore.Semaphore) (internalConn, bool) {
+// Both offsets are positive so even a single upgraded peer can
+// break a simultaneous TCP open with a legacy client.
+func (s *service) tcpRetryDelay(deviceID protocol.DeviceID) time.Duration {
+	if s.myID.Compare(deviceID) > 0 {
+		return 400 * time.Millisecond
+	}
+	return 200 * time.Millisecond
+}
+
+func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, dialTargets []dialTarget, parentSema *semaphore.Semaphore, registry nextDialRegistry) (internalConn, bool) {
 	// Group targets into buckets by priority
 	dialTargetBuckets := make(map[int][]dialTarget, len(dialTargets))
 	relayPriority := s.privateRelayDialPriority(deviceID, dialTargets)
@@ -1648,49 +1688,163 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 	slices.Sort(priorities)
 
 	sema := semaphore.MultiSemaphore{semaphore.New(dialMaxParallelPerDevice), parentSema}
-	for _, prio := range priorities {
+	// Recheck remaining targets, including lower priorities, once a
+	// stagger has given device configuration time to change.
+	recheck := false
+	for group, prio := range priorities {
 		tgts := dialTargetBuckets[prio]
 		res := make(chan internalConn, len(tgts))
 		wg := sync.WaitGroup{}
-		for _, tgt := range tgts {
-			sema.Take(1)
-			wg.Add(1)
-			go func(tgt dialTarget) {
-				defer func() {
-					wg.Done()
+		// Each attempt writes one slot. Only the device worker may update
+		// the registry, and only after a failed bucket has fully drained.
+		failedReuse := make([]bool, len(tgts))
+		retry := registry[deviceID].tcpRetry
+		var delayed []int
+		for i, tgt := range tgts {
+			if retry[tgt.addr] {
+				delayed = append(delayed, i)
+			}
+		}
+
+		// A winner stops only the pending dispatches. In-flight attempts
+		// retain their admission scope until the caller takes the result.
+		pending := ctx
+		var stopPending context.CancelFunc
+		var stopNetwork func() bool
+		if recheck || len(delayed) > 0 {
+			pending, stopPending = context.WithCancel(ctx)
+			if s.networkCtx != nil {
+				stopNetwork = context.AfterFunc(s.networkCtx, stopPending)
+			}
+		}
+		inactive := false
+		launch := func(i int) bool {
+			if stopPending != nil {
+				if sema.TakeWithContext(pending, 1) != nil {
+					return false
+				}
+			} else {
+				sema.Take(1)
+			}
+			tgt := tgts[i]
+			if recheck {
+				dev, ok := s.cfg.Device(deviceID)
+				if !ok || dev.Paused {
+					inactive = true
 					sema.Give(1)
-				}()
+					return false
+				}
+				if !tgt.stillAllowed(dev) {
+					// Discard this snapshot. A fresh lookup can still supply
+					// the same address independently of its static source.
+					sema.Give(1)
+					registry[deviceID].restoreDeadline(tgt)
+					delete(retry, tgt.addr)
+					return true
+				}
+			}
+			if pending.Err() != nil || s.networkStopped() {
+				sema.Give(1)
+				return false
+			}
+			delete(retry, tgt.addr)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer sema.Give(1)
 				conn, err := s.dialWithAdmission(ctx, tgt)
 				s.setConnectionStatus(tgt.addr, err)
 				if err != nil {
+					_, failedReuse[i] = err.(reusedTCPHandshakeError)
 					l.Debugln("dialing", deviceID, tgt.uri, "error:", err)
 				} else {
+					if stopPending != nil {
+						stopPending()
+					}
 					l.Debugln("dialing", deviceID, tgt.uri, "success:", conn)
 					res <- conn
 				}
-			}(tgt)
+			}()
+			return true
 		}
-
-		// Spawn a routine which will unblock main routine in case we fail
-		// to connect to anyone.
-		go func() {
-			wg.Wait()
-			close(res)
-		}()
-
-		// Wait for the first connection, or for channel closure.
-		if conn, ok := <-res; ok {
-			// Got a connection, means more might come back, hence spawn a
-			// routine that will do the discarding.
-			l.Debugln("connected to", deviceID, prio, "using", conn, conn.priority)
-			go func(deviceID protocol.DeviceID, prio int) {
-				wg.Wait()
-				l.Debugln("discarding", len(res), "connections while connecting to", deviceID, prio)
+		for i, tgt := range tgts {
+			if !retry[tgt.addr] && !launch(i) {
+				break
+			}
+		}
+		if stopPending != nil {
+			recheck = true
+			if len(delayed) > 0 && !inactive && pending.Err() == nil {
+				delay := s.tcpRetryDelay(deviceID)
+				timer := time.NewTimer(delay)
+				select {
+				case <-pending.Done():
+				case <-timer.C:
+					for _, i := range delayed {
+						if !launch(i) {
+							break
+						}
+					}
+				}
+				timer.Stop()
+			}
+			if stopNetwork != nil {
+				stopNetwork()
+			}
+			stopPending()
+		}
+		go func() { wg.Wait(); close(res) }()
+		winner, won := <-res
+		if won {
+			// Successful siblings that arrive after the first must be closed
+			// even when the owner can no longer accept the first one.
+			go func() {
 				for conn := range res {
 					conn.Close()
 				}
-			}(deviceID, prio)
-			return conn, ok
+			}()
+			if recheck {
+				dev, ok := s.cfg.Device(deviceID)
+				inactive = inactive || !ok || dev.Paused
+			}
+		}
+		if inactive || ctx.Err() != nil || s.networkStopped() {
+			if won {
+				winner.Close()
+			}
+			if context.Cause(ctx) == errHintsChanged {
+				// Resolution reserved all priorities. Exclude completed groups:
+				// their new failure markers represent real attempts.
+				for _, remaining := range priorities[group:] {
+					for _, tgt := range dialTargetBuckets[remaining] {
+						if retry[tgt.addr] {
+							registry[deviceID].restoreDeadline(tgt)
+						}
+					}
+				}
+			}
+			return internalConn{}, false
+		}
+		if won {
+			// The offset was spent even if a sibling won before the timer.
+			// TLS success does not guarantee a subsequent BEP Hello.
+			for _, i := range delayed {
+				delete(retry, tgts[i].addr)
+			}
+			l.Debugln("connected to", deviceID, prio, "using", winner, winner.priority)
+			return winner, true
+		}
+		for i, failed := range failedReuse {
+			if !failed {
+				continue
+			}
+			if retry == nil {
+				retry = make(map[string]bool)
+				dev := registry[deviceID]
+				dev.tcpRetry = retry
+				registry[deviceID] = dev
+			}
+			retry[tgts[i].addr] = true
 		}
 		// Failed to connect, report that fact.
 		l.Debugln("failed to connect to", deviceID, prio)
@@ -1735,8 +1889,17 @@ type nextDialRegistry map[protocol.DeviceID]nextDialDevice
 
 type nextDialDevice struct {
 	nextDial              map[string]time.Time
+	tcpRetry              map[string]bool // one-shot offsets, independent of forced redial deadlines
 	coolDownIntervalStart time.Time
 	attempts              int
+}
+
+// Undo only the current reservation. Startup can temporarily override
+// a still-valid deadline, which must survive a hint refresh.
+func (d nextDialDevice) restoreDeadline(tgt dialTarget) {
+	if _, reserved := d.nextDial[tgt.addr]; reserved {
+		d.nextDial[tgt.addr] = tgt.priorDial
+	}
 }
 
 func (r nextDialRegistry) get(device protocol.DeviceID, addr string) time.Time {
@@ -1780,7 +1943,11 @@ func (r nextDialRegistry) redialDevice(device protocol.DeviceID, now time.Time) 
 	if dev.attempts >= dialCoolDownMaxAttempts && now.Before(dev.coolDownIntervalStart.Add(dialCoolDownDelay)) {
 		return // Still cooling down
 	}
-	delete(r, device)
+	if len(dev.tcpRetry) > 0 {
+		r[device] = nextDialDevice{nextDial: make(map[string]time.Time), tcpRetry: dev.tcpRetry}
+	} else {
+		delete(r, device)
+	}
 }
 
 func (r nextDialRegistry) set(device protocol.DeviceID, addr string, next time.Time) {
@@ -1793,6 +1960,13 @@ func (r nextDialRegistry) set(device protocol.DeviceID, addr string, next time.T
 func (r nextDialRegistry) sleepDurationAndCleanup(now time.Time) time.Duration {
 	sleep := stdConnectionLoopSleep
 	for id, dev := range r {
+		// Keep a hint across one expired deadline: a slow sibling can
+		// outlast this address's backoff before the next resolution.
+		for addr := range dev.tcpRetry {
+			if _, present := dev.nextDial[addr]; !present {
+				delete(dev.tcpRetry, addr)
+			}
+		}
 		for address, next := range dev.nextDial {
 			if next.Before(now) {
 				// A slow dial/lookup may have consumed this deadline. Wake at
@@ -1815,7 +1989,12 @@ func (r nextDialRegistry) sleepDurationAndCleanup(now time.Time) time.Duration {
 			}
 		}
 		if len(dev.nextDial) == 0 && dev.attempts == 0 {
-			delete(r, id)
+			if len(dev.tcpRetry) == 0 {
+				delete(r, id)
+			} else {
+				// Preserve the offset, not the expired forced-redial count.
+				r[id] = dev
+			}
 		}
 	}
 	return sleep

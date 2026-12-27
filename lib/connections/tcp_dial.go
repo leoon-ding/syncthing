@@ -25,6 +25,12 @@ func init() {
 	}
 }
 
+// Both ends of a simultaneous TCP open may act as TLS clients. Preserve the
+// original error and use the failure only as a scheduling hint.
+type reusedTCPHandshakeError struct{ error }
+
+func (e reusedTCPHandshakeError) Unwrap() error { return e.error }
+
 type tcpDialer struct {
 	commonDialer
 
@@ -36,7 +42,7 @@ func (d *tcpDialer) Dial(ctx context.Context, _ protocol.DeviceID, uri *url.URL)
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := dialer.DialContextReusePortFunc(d.registry)(timeoutCtx, uri.Scheme, uri.Host)
+	conn, reused, err := dialer.DialContextReusePort(timeoutCtx, d.registry, uri.Scheme, uri.Host)
 	if err != nil {
 		return internalConn{}, err
 	}
@@ -55,6 +61,12 @@ func (d *tcpDialer) Dial(ctx context.Context, _ protocol.DeviceID, uri *url.URL)
 	err = tlsTimedHandshake(tc)
 	if err != nil {
 		tc.Close()
+		if ctx.Err() != nil {
+			return internalConn{}, ctx.Err()
+		}
+		if reused {
+			err = reusedTCPHandshakeError{err}
+		}
 		return internalConn{}, err
 	}
 
