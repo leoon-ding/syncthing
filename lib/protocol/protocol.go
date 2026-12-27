@@ -286,7 +286,7 @@ func (g *PathGuard) Stop() {
 	if g != nil {
 		g.stopped.Store(true)
 		g.mu.Lock()
-		g.mu.Unlock()
+		g.mu.Unlock() //nolint:staticcheck // SA2001: Wait for any in-flight Refresh before the caller releases its owner.
 	}
 }
 

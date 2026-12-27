@@ -148,7 +148,7 @@ func DialContextReusePortFunc(registry *registry.Registry) func(ctx context.Cont
 // the registered listener. Proxy and ordinary fallback sockets never qualify.
 func DialContextReusePort(ctx context.Context, registry *registry.Registry, network, addr string) (net.Conn, bool, error) {
 	if proxy.FromEnvironment() == proxy.Direct {
-		local := registry.Get(network, func(addr interface{}) bool {
+		local := registry.Get(network, func(addr any) bool {
 			return addr.(*net.TCPAddr).IP.IsUnspecified()
 		})
 		if local != nil {

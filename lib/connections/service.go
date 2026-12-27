@@ -1714,7 +1714,7 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 		if recheck || len(delayed) > 0 {
 			pending, stopPending = context.WithCancel(ctx)
 			if s.networkCtx != nil {
-				stopNetwork = context.AfterFunc(s.networkCtx, stopPending)
+				stopNetwork = context.AfterFunc(s.networkCtx, stopPending) //nolint:contextcheck // Network shutdown independently cancels the caller-derived dispatch scope.
 			}
 		}
 		inactive := false
@@ -1724,7 +1724,7 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 					return false
 				}
 			} else {
-				sema.Take(1)
+				sema.Take(1) //nolint:contextcheck // Ordinary dials keep the existing queue and check cancellation before dispatch.
 			}
 			tgt := tgts[i]
 			if recheck {
@@ -1748,14 +1748,12 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 				return false
 			}
 			delete(retry, tgt.addr)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer sema.Give(1)
 				conn, err := s.dialWithAdmission(ctx, tgt)
 				s.setConnectionStatus(tgt.addr, err)
 				if err != nil {
-					_, failedReuse[i] = err.(reusedTCPHandshakeError)
+					_, failedReuse[i] = errors.AsType[reusedTCPHandshakeError](err)
 					l.Debugln("dialing", deviceID, tgt.uri, "error:", err)
 				} else {
 					if stopPending != nil {
@@ -1764,7 +1762,7 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 					l.Debugln("dialing", deviceID, tgt.uri, "success:", conn)
 					res <- conn
 				}
-			}()
+			})
 			return true
 		}
 		for i, tgt := range tgts {
@@ -1812,7 +1810,7 @@ func (s *service) dialParallel(ctx context.Context, deviceID protocol.DeviceID, 
 			if won {
 				winner.Close()
 			}
-			if context.Cause(ctx) == errHintsChanged {
+			if errors.Is(context.Cause(ctx), errHintsChanged) {
 				// Dispatch consumes the retry marker. If a stagger was interrupted,
 				// no address in any lower priority group got a chance to dial.
 				// Keep the backoff of actual attempts in this and earlier groups.
