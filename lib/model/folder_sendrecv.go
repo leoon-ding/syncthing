@@ -537,15 +537,18 @@ func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions 
 		f.deleteFile(file, dbUpdateChan, scanChan)
 	}
 
-	// Process in reverse order to delete depth first
-	for i := range dirDeletions {
+	// Pull order may be random. Reverse lexical order puts every child
+	// before its parent because the parent path is a prefix.
+	slices.SortFunc(dirDeletions, func(a, b protocol.FileInfo) int {
+		return strings.Compare(b.Name, a.Name)
+	})
+	for _, dir := range dirDeletions {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
 
-		dir := dirDeletions[len(dirDeletions)-i-1]
 		f.sl.DebugContext(ctx, "Deleting directory", slogutil.FilePath(dir.Name))
 		f.deleteDir(dir, dbUpdateChan, scanChan)
 	}

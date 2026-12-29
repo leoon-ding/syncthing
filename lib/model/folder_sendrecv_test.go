@@ -923,6 +923,47 @@ func TestPullCtxCancel(t *testing.T) {
 	}
 }
 
+func TestPullDeleteNestedDirectories(t *testing.T) {
+	for _, order := range []config.PullOrder{config.PullOrderNewestFirst, config.PullOrderRandom, config.PullOrderAlphabetic} {
+		t.Run(order.String(), func(t *testing.T) {
+			m, f := setupSendReceiveFolder(t)
+			f.Order = order
+			ffs := f.Filesystem()
+			for _, branch := range []string{"a", "b"} {
+				dir := filepath.Join("root", branch, "sub", "leaf")
+				must(t, ffs.MkdirAll(dir, 0o755))
+				writeFile(t, ffs, filepath.Join(dir, "file"), []byte("data"))
+			}
+			must(t, f.scanSubdirs(t.Context(), nil))
+
+			// Make children newer than their parents so newest-first reliably
+			// yields a child before its parent, even without random ordering.
+			var deleted []protocol.FileInfo
+			for file, err := range itererr.Zip(m.LocalFiles(f.ID, protocol.LocalDeviceID)) {
+				must(t, err)
+				file.SetDeleted(device1.Short())
+				file.ModifiedS = int64(strings.Count(file.Name, string(filepath.Separator)))
+				deleted = append(deleted, file)
+			}
+			must(t, m.sdb.Update(f.ID, device1, deleted))
+
+			changed, err := f.pullerIteration(t.Context(), make(chan string, len(deleted)))
+			must(t, err)
+			if changed != len(deleted) || len(f.tempPullErrors) != 0 {
+				t.Fatalf("deleted %d of %d items in one iteration, errors: %v", changed, len(deleted), f.tempPullErrors)
+			}
+			if _, err := ffs.Lstat("root"); !fs.IsNotExist(err) {
+				t.Fatalf("expected root to be removed, got %v", err)
+			}
+			need, err := m.NeedSize(f.ID, protocol.LocalDeviceID)
+			must(t, err)
+			if need.TotalItems() != 0 {
+				t.Fatalf("still needed after deletion: %v", need)
+			}
+		})
+	}
+}
+
 func TestPullDeleteUnscannedDir(t *testing.T) {
 	_, f := setupSendReceiveFolder(t)
 	ffs := f.Filesystem()
