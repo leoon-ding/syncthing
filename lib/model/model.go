@@ -134,7 +134,8 @@ type Model interface {
 }
 
 type model struct {
-	folderAccess *FolderAccess
+	folderAccess      *FolderAccess
+	bindReceiveFolder ReceiveFolderBinder
 	*suture.Supervisor
 
 	// constructor parameters
@@ -218,16 +219,32 @@ var (
 // where it sends index information to connected peers and responds to requests
 // for file data without altering the local folder in any way.
 func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFiles []string, evLogger events.Logger, keyGen *protocol.KeyGenerator, access ...*FolderAccess) Model {
+	var opts Options
+	if len(access) > 0 {
+		opts.FolderAccess = access[0]
+	}
+	return NewModelWithOptions(cfg, id, sdb, protectedFiles, evLogger, keyGen, opts)
+}
+
+// Options contains run-local capabilities installed before any folder starts.
+type Options struct {
+	FolderAccess      *FolderAccess
+	BindReceiveFolder ReceiveFolderBinder
+}
+
+func NewModelWithOptions(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFiles []string, evLogger events.Logger, keyGen *protocol.KeyGenerator, opts Options) Model {
 	spec := svcutil.SpecWithDebugLogger()
 	m := &model{
 		Supervisor: suture.New("model", spec),
 
 		// constructor parameters
-		cfg:            cfg,
-		id:             id,
-		sdb:            sdb,
-		protectedFiles: protectedFiles,
-		evLogger:       evLogger,
+		cfg:               cfg,
+		id:                id,
+		sdb:               sdb,
+		protectedFiles:    protectedFiles,
+		evLogger:          evLogger,
+		folderAccess:      opts.FolderAccess,
+		bindReceiveFolder: opts.BindReceiveFolder,
 
 		// constant or concurrency safe fields
 		progressEmitter:      NewProgressEmitter(cfg, evLogger),
@@ -267,9 +284,6 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 	m.Add(m.indexHandlers)
 	m.Add(svcutil.AsService(m.serve, m.String()))
 
-	if len(access) > 0 {
-		m.folderAccess = access[0]
-	}
 	return m
 }
 
@@ -352,7 +366,7 @@ func (m *model) fatal(err error) {
 }
 
 // Need to hold lock on m.mut when calling this.
-func (m *model) addAndStartFolderLocked(cfg config.FolderConfiguration, cacheIgnoredFiles bool) {
+func (m *model) addAndStartFolderLocked(cfg config.FolderConfiguration, cacheIgnoredFiles bool, binding receiveBinding) {
 	ignores := ignore.New(cfg.Filesystem(), ignore.WithCache(cacheIgnoredFiles))
 	if cfg.Type != config.FolderTypeReceiveEncrypted {
 		if err := ignores.Load(".stignore"); err != nil && !fs.IsNotExist(err) {
@@ -360,11 +374,11 @@ func (m *model) addAndStartFolderLocked(cfg config.FolderConfiguration, cacheIgn
 		}
 	}
 
-	m.addAndStartFolderLockedWithIgnores(cfg, ignores)
+	m.addAndStartFolderLockedWithIgnores(cfg, ignores, binding)
 }
 
 // Only needed for testing, use addAndStartFolderLocked instead.
-func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguration, ignores *ignore.Matcher) {
+func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguration, ignores *ignore.Matcher, binding receiveBinding) {
 	m.folderCfgs[cfg.ID] = cfg
 	m.folderIgnores[cfg.ID] = ignores
 
@@ -396,7 +410,7 @@ func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguratio
 	if err != nil {
 		panic(fmt.Errorf("error getting sequence number: %w", err))
 	}
-	if seq == 0 {
+	if seq == 0 && binding.err == nil {
 		// It's a blank folder, so this may the first time we're looking at
 		// it. Attempt to create and tag with our marker as appropriate. We
 		// don't really do anything with errors at this point except warn -
@@ -425,7 +439,7 @@ func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguratio
 	_ = ffs.Hide(".stignore")
 
 	var ver versioner.Versioner
-	if cfg.Versioning.Type != "" {
+	if cfg.Versioning.Type != "" && binding.policy == nil && binding.err == nil {
 		var err error
 		ver, err = versioner.New(cfg)
 		if err != nil {
@@ -437,6 +451,13 @@ func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguratio
 	m.warnAboutOverwritingProtectedFiles(cfg, ignores)
 
 	p := folderFactory(m, ignores, cfg, ver, m.evLogger, m.folderIOLimiter)
+	if cfg.Type == config.FolderTypeReceiveOnly {
+		receiver, ok := p.(*receiveOnlyFolder)
+		if !ok {
+			panic("receive-only folder factory returned an unexpected type")
+		}
+		receiver.receiveBinding = binding
+	}
 	m.folderRunners.Add(folder, p)
 
 	slog.Info("Ready to synchronize", cfg.LogAttr())
@@ -535,6 +556,7 @@ func (m *model) restartFolder(from, to config.FolderConfiguration, cacheIgnoredF
 		panic("bug: folder restart cannot change ID")
 	}
 	folder := to.ID
+	binding := m.bindReceive(to)
 
 	// This mutex protects the entirety of the restart operation, preventing
 	// there from being more than one folder restart operation in progress
@@ -556,7 +578,7 @@ func (m *model) restartFolder(from, to config.FolderConfiguration, cacheIgnoredF
 
 	m.cleanupFolderLocked(from)
 	if !to.Paused {
-		m.addAndStartFolderLocked(to, cacheIgnoredFiles)
+		m.addAndStartFolderLocked(to, cacheIgnoredFiles, binding)
 	}
 
 	runner, _ := m.folderRunners.Get(to.ID)
@@ -578,10 +600,11 @@ func (m *model) restartFolder(from, to config.FolderConfiguration, cacheIgnoredF
 }
 
 func (m *model) newFolder(cfg config.FolderConfiguration, cacheIgnoredFiles bool) error {
+	binding := m.bindReceive(cfg)
 	m.mut.Lock()
 	defer m.mut.Unlock()
 
-	m.addAndStartFolderLocked(cfg, cacheIgnoredFiles)
+	m.addAndStartFolderLocked(cfg, cacheIgnoredFiles, binding)
 
 	// Cluster configs might be received and processed before reaching this
 	// point, i.e. before the folder is started. If that's the case, start

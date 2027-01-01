@@ -132,6 +132,9 @@ type sendReceiveFolder struct {
 	writeLimiter       *semaphore.Semaphore
 
 	tempPullErrors map[string]string // pull errors that might be just transient
+	// The pull loop may commit a replacement before deleting its sibling.
+	// Retain only the previous metadata for this iteration, never blocks.
+	siblingUpdates map[string]protocol.FileInfo
 }
 
 func newSendReceiveFolder(model *model, ignores *ignore.Matcher, cfg config.FolderConfiguration, ver versioner.Versioner, evLogger events.Logger, ioLimiter *semaphore.Semaphore) service {
@@ -288,6 +291,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 		doneWg.Done()
 	}()
 
+	defer func() { f.siblingUpdates = nil }()
 	fileDeletions, dirDeletions, err := f.processNeeded(ctx, dbUpdateChan, copyChan, scanChan)
 
 	// Signal copy and puller routines that we are done with the in data for
@@ -339,6 +343,9 @@ loop:
 			f.sl.DebugContext(ctx, "Ignoring file deletion per config", slogutil.FilePath(file.FileName()))
 			continue
 		}
+		if !f.allowReceive(file.Name) {
+			continue
+		}
 
 		switch {
 		case f.ignores.Match(file.Name).IsIgnored():
@@ -361,22 +368,35 @@ loop:
 
 		case file.IsDeleted():
 			switch {
-			case file.IsDirectory():
+			case f.policy == nil && file.IsDirectory():
 				// Perform directory deletions at the end, as we may have
 				// files to delete inside them before we get to that point.
 				dirDeletions = append(dirDeletions, file)
-			case file.IsSymlink():
+			case f.policy == nil && file.IsSymlink():
 				f.deleteFile(file, dbUpdateChan, scanChan)
 			default:
 				df, ok, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 				if err != nil {
 					return nil, nil, err
 				}
+				// We may have missed a type change before the deletion.
+				// Queue directories by local type but retain the remote
+				// tombstone, including its original type and version.
+				if f.policy != nil {
+					dir := file.IsDirectory()
+					if ok && !df.IsDeleted() {
+						dir = df.IsDirectory()
+					}
+					if dir {
+						dirDeletions = append(dirDeletions, file)
+						continue
+					}
+				}
 				// Local file can be already deleted, but with a lower version
 				// number, hence the deletion coming in again as part of
 				// WithNeed, furthermore, the file can simply be of the wrong
 				// type if we haven't yet managed to pull it.
-				if ok && !df.IsDeleted() && !df.IsSymlink() && !df.IsDirectory() && !df.IsInvalid() {
+				if file.Type == protocol.FileInfoTypeFile && ok && !df.IsDeleted() && !df.IsSymlink() && !df.IsDirectory() && !df.IsInvalid() {
 					fileDeletions[file.Name] = file
 					// Put files into buckets per first hash
 					key := string(df.BlocksHash)
@@ -397,12 +417,22 @@ loop:
 				// copy.
 				f.shortcutFile(file, dbUpdateChan)
 			} else {
+				if f.policy != nil && f.batchPolicy == nil && (!hasCurFile || curFile.Deleted || (!curFile.IsInvalid() && !curFile.IsDirectory() && !curFile.IsSymlink())) {
+					if f.siblingUpdates == nil {
+						f.siblingUpdates = make(map[string]protocol.FileInfo)
+					}
+					f.siblingUpdates[filepath.Dir(file.Name)] = protocol.FileInfo{Name: file.Name, Version: curFile.Version.Copy(), Deleted: !hasCurFile || curFile.Deleted}
+				}
 				// Queue files for processing after directories and symlinks.
 				f.queue.Push(file.Name, file.Size, file.ModTime())
 			}
 
 		case (build.IsWindows || build.IsAndroid) && file.IsSymlink():
-			if err := f.handleSymlinkCheckExisting(file, scanChan); err != nil {
+			if f.policy != nil {
+				file.SetUnsupported() // the handoff must not report a new on-disk link
+			}
+			h, err := f.handleSymlinkCheckExisting(file, scanChan)
+			if err = h.finish(err); err != nil {
 				f.newPullError(file.Name, fmt.Errorf("handling unsupported symlink: %w", err))
 				break
 			}
@@ -478,8 +508,15 @@ nextFile:
 			// desired state with the delete bit set is in the deletion
 			// map.
 			desired := fileDeletions[candidate.Name]
+			if !f.allowReceive(candidate.Name) {
+				continue
+			}
 			if err := f.renameFile(candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
 				f.sl.DebugContext(ctx, "Rename shortcut failed", slogutil.FilePath(fi.Name), slogutil.Error(err))
+				if !f.allowReceive(fi.Name) {
+					f.queue.Done(fileName)
+					continue nextFile
+				}
 				// Failed to rename, try next one.
 				continue
 			}
@@ -527,15 +564,35 @@ func popCandidate(buckets map[string][]protocol.FileInfo, key string) (protocol.
 }
 
 func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions map[string]protocol.FileInfo, dirDeletions []protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+	var batch *deleteBatch
+	if f.batchPolicy != nil && len(fileDeletions) > 1 {
+		batch = &deleteBatch{}
+	}
 	for _, file := range fileDeletions {
 		select {
 		case <-ctx.Done():
+			f.flushDeletes(ctx, batch, dbUpdateChan, scanChan)
 			return
 		default:
 		}
 
-		f.deleteFile(file, dbUpdateChan, scanChan)
+		if f.allowReceive(file.Name) {
+			if batch == nil {
+				f.deleteFile(file, dbUpdateChan, scanChan)
+				continue
+			}
+			cur, ok, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+			if err != nil {
+				f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
+				continue
+			}
+			f.deleteFileOrQueue(file, cur, ok, dbUpdateChan, scanChan, batch)
+			if len(batch.changes) == 32 {
+				f.flushDeletes(ctx, batch, dbUpdateChan, scanChan)
+			}
+		}
 	}
+	f.flushDeletes(ctx, batch, dbUpdateChan, scanChan)
 
 	// Pull order may be random. Reverse lexical order puts every child
 	// before its parent because the parent path is a prefix.
@@ -550,7 +607,9 @@ func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions 
 		}
 
 		f.sl.DebugContext(ctx, "Deleting directory", slogutil.FilePath(dir.Name))
-		f.deleteDir(dir, dbUpdateChan, scanChan)
+		if f.allowReceive(dir.Name) {
+			f.deleteDir(dir, dbUpdateChan, scanChan)
+		}
 	}
 }
 
@@ -559,6 +618,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 	// Used in the defer closure below, updated by the function body. Take
 	// care not declare another err.
 	var err error
+	var handoff *ReceiveHandoff
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
@@ -594,12 +654,14 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 	// that don't result in a conflict.
 	case err == nil && !info.IsDir():
 		// Check that it is what we have in the database.
-		curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+		var curFile protocol.FileInfo
+		var hasCurFile bool
+		curFile, hasCurFile, err = f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 		if err != nil {
 			f.newPullError(file.Name, fmt.Errorf("handling dir: %w", err))
 			return
 		}
-		if err := f.scanIfItemChanged(file.Name, info, curFile, hasCurFile, false, scanChan); err != nil {
+		if err = f.scanIfItemChanged(file.Name, info, curFile, hasCurFile, false, scanChan); err != nil {
 			f.newPullError(file.Name, fmt.Errorf("handling dir: %w", err))
 			return
 		}
@@ -615,7 +677,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 			}, curFile.Name)
 		} else {
-			err = f.deleteItemOnDisk(curFile, scanChan)
+			handoff, err = f.removeForReplacement(curFile, file, scanChan)
 		}
 		if err != nil {
 			f.newPullError(file.Name, err)
@@ -654,7 +716,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 			return f.mtimefs.Chmod(path, mode|(info.Mode()&retainBits))
 		}
 
-		if err = f.inWritableDir(mkdir, file.Name); err == nil {
+		if err = handoff.finish(f.inWritableDir(mkdir, file.Name)); err == nil {
 			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleDir}
 		} else {
 			f.newPullError(file.Name, fmt.Errorf("creating directory: %w", err))
@@ -686,6 +748,9 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 // checkParent verifies that the thing we are handling lives inside a directory,
 // and not a symlink or regular file. It also resurrects missing parent dirs.
 func (f *sendReceiveFolder) checkParent(file string, scanChan chan<- string) bool {
+	if !f.allowReceive(file) {
+		return false
+	}
 	parent := filepath.Dir(file)
 
 	if err := osutil.TraversesSymlink(f.mtimefs, parent); err != nil {
@@ -763,7 +828,8 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 		return
 	}
 
-	if err = f.handleSymlinkCheckExisting(file, scanChan); err != nil {
+	handoff, err := f.handleSymlinkCheckExisting(file, scanChan)
+	if err != nil {
 		f.newPullError(file.Name, fmt.Errorf("handling symlink: %w", err))
 		return
 	}
@@ -777,29 +843,29 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 		return f.setPlatformData(&file, path)
 	}
 
-	if err = f.inWritableDir(createLink, file.Name); err == nil {
+	if err = handoff.finish(f.inWritableDir(createLink, file.Name)); err == nil {
 		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleSymlink}
 	} else {
 		f.newPullError(file.Name, fmt.Errorf("symlink create: %w", err))
 	}
 }
 
-func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, scanChan chan<- string) error {
+func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, scanChan chan<- string) (*ReceiveHandoff, error) {
 	// If there is already something under that name, we need to handle that.
 	info, err := f.mtimefs.Lstat(file.Name)
 	if err != nil {
 		if fs.IsNotExist(err) {
-			return nil
+			return nil, nil //nolint:nilnil // An absent path needs no handoff before link creation.
 		}
-		return err
+		return nil, err
 	}
 	// Check that it is what we have in the database.
 	curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := f.scanIfItemChanged(file.Name, info, curFile, hasCurFile, false, scanChan); err != nil {
-		return err
+		return nil, err
 	}
 	// Remove it to replace with the symlink. This also handles the
 	// "change symlink type" path.
@@ -809,12 +875,11 @@ func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, s
 		// archiving.
 		// Directories and symlinks aren't checked for conflicts.
 
-		return f.inWritableDir(func(name string) error {
+		return nil, f.inWritableDir(func(name string) error {
 			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 		}, curFile.Name)
-	} else {
-		return f.deleteItemOnDisk(curFile, scanChan)
 	}
+	return f.removeForReplacement(curFile, file, scanChan)
 }
 
 // deleteDir attempts to remove a directory that was deleted on a remote
@@ -859,6 +924,10 @@ func (f *sendReceiveFolder) deleteDir(file protocol.FileInfo, dbUpdateChan chan<
 		return
 	}
 
+	if f.policy != nil && !cur.IsDirectory() {
+		err = errModified
+		return
+	}
 	if err = f.deleteDirOnDisk(file.Name, scanChan); err != nil {
 		return
 	}
@@ -877,6 +946,33 @@ func (f *sendReceiveFolder) deleteFile(file protocol.FileInfo, dbUpdateChan chan
 }
 
 func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+	f.deleteFileOrQueue(file, cur, hasCur, dbUpdateChan, scanChan, nil)
+}
+
+func (f *sendReceiveFolder) finishDelete(file protocol.FileInfo, err error) {
+	switch {
+	case err != nil:
+		f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
+		if file.IsSymlink() {
+			slog.Info("Failed to delete symlink", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
+		} else {
+			slog.Info("Failed to delete file", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
+		}
+	case file.IsSymlink():
+		slog.Info("Deleted symlink", f.LogAttr(), file.LogAttr())
+	default:
+		slog.Info("Deleted file", f.LogAttr(), file.LogAttr())
+	}
+	f.evLogger.Log(events.ItemFinished, map[string]any{
+		"folder": f.folderID,
+		"item":   file.Name,
+		"error":  events.Error(err),
+		"type":   "file",
+		"action": "delete",
+	})
+}
+
+func (f *sendReceiveFolder) deleteFileOrQueue(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, batch *deleteBatch) {
 	// Used in the defer closure below, updated by the function body. Take
 	// care not declare another err.
 	var err error
@@ -890,24 +986,11 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		"action": "delete",
 	})
 
+	queued := false
 	defer func() {
-		kind := "file"
-		if file.IsSymlink() {
-			kind = "symlink"
+		if !queued {
+			f.finishDelete(file, err)
 		}
-		if err != nil {
-			f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
-			slog.Info("Failed to delete "+kind, f.LogAttr(), file.LogAttr(), slogutil.Error(err))
-		} else {
-			slog.Info("Deleted "+kind, f.LogAttr(), file.LogAttr())
-		}
-		f.evLogger.Log(events.ItemFinished, map[string]interface{}{
-			"folder": f.folderID,
-			"item":   file.Name,
-			"error":  events.Error(err),
-			"type":   "file",
-			"action": "delete",
-		})
 	}()
 
 	if err = f.checkToBeDeleted(file, cur, hasCur, scanChan); err != nil {
@@ -932,6 +1015,25 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		err = f.inWritableDir(func(name string) error {
 			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 		}, cur.Name)
+
+	case f.policy != nil && !cur.IsSymlink():
+		if batch != nil {
+			var before fs.FileInfo
+			before, err = fs.SnapshotMoveSource(f.mtimefs, cur.Name)
+			if err == nil {
+				batch.changes = append(batch.changes, ReceiveChange{Action: ReceiveDelete, Current: cur, Target: file})
+				batch.before = append(batch.before, before)
+				queued = true
+			}
+			return
+		}
+		var h *ReceiveHandoff
+		h, err = f.beginHandoff(ReceiveChange{Action: ReceiveDelete, Current: cur, Target: file, SiblingBefore: f.siblingUpdates[filepath.Dir(cur.Name)]}, scanChan)
+		if err = h.finish(err); err != nil {
+			// A missing destination or an error after the move must never
+			// fall through to the missing-source shortcut below.
+			return
+		}
 
 	case f.versioner != nil && !cur.IsSymlink():
 		// If we have a versioner, use that to move the file away
@@ -1061,11 +1163,30 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 
 	tempName := fs.TempName(target.Name)
 
-	if f.versioner != nil {
-		err = f.CheckAvailableSpace(uint64(source.Size)) //nolint:gosec
+	var handoff *ReceiveHandoff
+	if f.versioner != nil || f.policy != nil {
+		if f.policy != nil {
+			// Let the regular pull path resolve source conflicts and verify
+			// any existing partial download instead of truncating it here.
+			if source.InConflictWith(cur) {
+				err = errModified
+				return err
+			}
+			if _, statErr := f.mtimefs.Lstat(tempName); !fs.IsNotExist(statErr) {
+				err = errModified
+				return err
+			}
+		}
+		size := source.Size
+		if f.policy != nil {
+			size = cur.Size
+		}
+		err = f.CheckAvailableSpace(uint64(size)) //nolint:gosec
 		if err == nil {
 			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
-			if err == nil {
+			if err == nil && f.policy != nil {
+				handoff, err = f.beginHandoff(ReceiveChange{Action: ReceiveRename, Current: cur, Target: source, RenameTo: target}, scanChan)
+			} else if err == nil {
 				err = f.inWritableDir(f.versioner.Archive, source.Name)
 			}
 		}
@@ -1086,7 +1207,10 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	// of the source and the creation of the target temp file. Fix-up the metadata,
 	// update the local index of the target file and rename from temp to real name.
 
-	if err = f.performFinish(target, curTarget, true, tempName, dbUpdateChan, scanChan); err != nil {
+	// A destination absent at the initial check must not be adopted if it
+	// appeared while the receive owner was persisting the source handoff.
+	err = f.performFinish(target, curTarget, ok || f.policy == nil, tempName, dbUpdateChan, scanChan)
+	if err = handoff.finish(err); err != nil {
 		return err
 	}
 
@@ -1644,6 +1768,21 @@ loop:
 }
 
 func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {
+	if f.policy != nil {
+		if err := f.policy.Check(file.Name); err != nil {
+			return err
+		}
+		if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(file.Name)); err != nil {
+			return err
+		}
+		tmp, err := f.mtimefs.Lstat(tempName)
+		if err != nil {
+			return err
+		}
+		if !tmp.IsRegular() || filepath.Dir(tempName) != filepath.Dir(file.Name) {
+			return errModified
+		}
+	}
 	// Set the correct permission bits on the new file
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err := f.mtimefs.Chmod(tempName, fs.FileMode(file.Permissions&0o777)); err != nil {
@@ -1656,6 +1795,7 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 		return fmt.Errorf("setting metadata: %w", err)
 	}
 
+	var readOnlyTarget bool
 	if stat, err := f.mtimefs.Lstat(file.Name); err == nil {
 		// There is an old file or directory already in place. We need to
 		// handle that.
@@ -1673,8 +1813,12 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 			err = f.inWritableDir(func(name string) error {
 				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 			}, curFile.Name)
-		} else {
+		} else if f.policy == nil || curFile.IsDirectory() || curFile.IsSymlink() {
 			err = f.deleteItemOnDisk(curFile, scanChan)
+		} else if !stat.IsRegular() {
+			return errModified
+		} else {
+			readOnlyTarget = build.IsWindows && stat.Mode()&0o200 == 0
 		}
 		if err != nil {
 			return fmt.Errorf("moving for conflict: %w", err)
@@ -1685,7 +1829,20 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 
 	// Replace the original content with the new one. If it didn't work,
 	// leave the temp file in place for reuse.
-	if err := osutil.RenameOrCopy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, tempName, file.Name); err != nil {
+	var err error
+	if f.policy != nil {
+		// RenameOrCopy may remove the destination before attempting a
+		// rename on Windows or on a copy fallback. Never pre-unlink it.
+		err = f.inWritableDir(func(path string) error {
+			if readOnlyTarget {
+				return replaceReadOnly(f.mtimefs, tempName, path)
+			}
+			return f.mtimefs.Rename(tempName, path)
+		}, file.Name)
+	} else {
+		err = osutil.RenameOrCopy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, tempName, file.Name)
+	}
+	if err != nil {
 		return fmt.Errorf("replacing file: %w", err)
 	}
 
@@ -1694,6 +1851,35 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 
 	// Record the updated file in the index
 	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleFile}
+	return nil
+}
+
+// Windows refuses to rename over a read-only file. Never unlink the old
+// file or restore its permissions onto a different occupant after failure.
+func replaceReadOnly(filesystem fs.Filesystem, from, to string) error {
+	before, err := fs.SnapshotMoveSource(filesystem, to)
+	if err != nil {
+		return err
+	}
+	if before.Mode()&0o200 != 0 {
+		return errModified
+	}
+	if err := filesystem.Chmod(to, before.Mode()|0o200); err != nil {
+		return fmt.Errorf("making replacement target writable: %w", err)
+	}
+	if err := filesystem.Rename(from, to); err != nil {
+		current, statErr := fs.SnapshotMoveSource(filesystem, to)
+		if statErr != nil {
+			return errors.Join(err, statErr)
+		}
+		if !filesystem.SameFile(before, current) {
+			return errors.Join(err, errModified)
+		}
+		if restoreErr := filesystem.Chmod(to, before.Mode()); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restoring read-only target: %w", restoreErr))
+		}
+		return err
+	}
 	return nil
 }
 
@@ -1790,7 +1976,17 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob) in
 
 		// All updates to file/folder objects that originated remotely
 		// (across the network) use this call to updateLocals
-		f.updateLocalsFromPulling(files)
+		err := f.updateLocalsFromPulling(files)
+		if f.policy != nil && err != nil {
+			for _, file := range files {
+				f.newPullError(file.Name, fmt.Errorf("updating receive index: %w", err))
+			}
+			found = false
+			return nil
+		}
+		if f.policy != nil {
+			f.policy.Committed(files)
+		}
 
 		if found {
 			f.ReceivedFile(lastFile.Name, lastFile.IsDeleted())
@@ -1923,7 +2119,9 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 }
 
 func (f *sendReceiveFolder) newPullError(path string, err error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	// A receive owner can independently cancel or time out a handoff.
+	// A live runner must retry, even when nothing else changed.
+	if f.policy == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		// Error because the folder stopped - no point logging/tracking
 		return
 	}
@@ -1947,7 +2145,14 @@ func (f *sendReceiveFolder) newPullError(path string, err error) {
 	f.sl.Debug("New pull error", slogutil.FilePath(path), slogutil.Error(err))
 }
 
-// deleteItemOnDisk deletes the file represented by old that is about to be replaced by new.
+func (f *sendReceiveFolder) removeForReplacement(cur, target protocol.FileInfo, scanChan chan<- string) (*ReceiveHandoff, error) {
+	if f.policy != nil && cur.Type == protocol.FileInfoTypeFile {
+		return f.beginHandoff(ReceiveChange{Action: ReceiveReplace, Current: cur, Target: target}, scanChan)
+	}
+	return nil, f.deleteItemOnDisk(cur, scanChan)
+}
+
+// deleteItemOnDisk removes an item not handled by the receive policy.
 func (f *sendReceiveFolder) deleteItemOnDisk(item protocol.FileInfo, scanChan chan<- string) (err error) {
 	defer func() {
 		if err != nil {
@@ -1979,11 +2184,35 @@ func (f *sendReceiveFolder) deleteDirOnDisk(dir string, scanChan chan<- string) 
 	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(dir)); err != nil {
 		return err
 	}
+	if f.policy != nil {
+		// A queued Revert parent can now have a child awaiting takeover.
+		if err := f.policy.Check(dir); err != nil {
+			return err
+		}
+	}
 
 	if err := f.deleteDirOnDiskHandleChildren(dir, scanChan); err != nil {
 		return err
 	}
 
+	if f.policy != nil {
+		// The entry may have changed type while waiting for its children.
+		// Remove also unlinks files, which must go through handoff.
+		return f.inWritableDir(func(path string) error {
+			info, err := f.mtimefs.Lstat(path)
+			if fs.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() {
+				scanChan <- path
+				return errModified
+			}
+			return f.mtimefs.Remove(path)
+		}, dir)
+	}
 	err := f.inWritableDir(f.mtimefs.Remove, dir)
 	if err == nil || fs.IsNotExist(err) {
 		// It was removed or it doesn't exist to start with

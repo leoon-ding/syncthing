@@ -44,6 +44,7 @@ type folder struct {
 	stateTracker
 	config.FolderConfiguration
 	*stats.FolderStatisticsReference
+	receiveBinding
 
 	ioLimiter *semaphore.Semaphore
 
@@ -345,6 +346,9 @@ func (f *folder) getHealthErrorAndLoadIgnores() error {
 }
 
 func (f *folder) getHealthErrorWithoutIgnores() error {
+	if f.receiveBinding.err != nil {
+		return f.receiveBinding.err
+	}
 	// Check for folder errors, with the most serious and specific first and
 	// generic ones like out of space on the home disk later.
 

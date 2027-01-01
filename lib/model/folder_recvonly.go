@@ -8,6 +8,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -71,6 +72,9 @@ func (f *receiveOnlyFolder) Revert() {
 }
 
 func (f *receiveOnlyFolder) revert(ctx context.Context) error {
+	if f.receiveBinding.err != nil {
+		return f.receiveBinding.err
+	}
 	f.sl.InfoContext(ctx, "Reverting folder")
 
 	f.setState(FolderScanning)
@@ -81,16 +85,20 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 	defer close(scanChan)
 
 	delQueue := &deleteQueue{
-		handler:  f, // for the deleteItemOnDisk and deleteDirOnDisk methods
+		handler:  f,
 		ignores:  f.ignores,
 		scanChan: scanChan,
 	}
 
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
-		f.updateLocalsFromScanning(files)
+		err := f.updateLocalsFromScanning(files)
+		if f.policy != nil {
+			return err
+		}
 		return nil
 	})
 
+	var revertErr error
 	for fi, err := range itererr.Zip(f.db.AllLocalFiles(f.folderID, protocol.LocalDeviceID)) {
 		if err != nil {
 			return err
@@ -99,6 +107,14 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			// We're only interested in files that have changed locally in
 			// receive only mode.
 			continue
+		}
+		if f.policy != nil {
+			if err := f.policy.Check(fi.Name); err != nil {
+				if revertErr == nil {
+					revertErr = err
+				}
+				continue
+			}
 		}
 
 		fi.LocalFlags &^= protocol.FlagLocalReceiveOnly
@@ -122,6 +138,12 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			l.Debugf("Revert: deleting %s: %v\n", fi.Name, err)
 			handled, err := delQueue.handle(fi)
 			if err != nil {
+				if f.policy != nil {
+					if revertErr == nil {
+						revertErr = fmt.Errorf("reverting %s: %w", fi.Name, err)
+					}
+					scanChan <- fi.Name
+				}
 				continue
 			}
 			if !handled {
@@ -147,7 +169,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 		}
 
 		batch.Append(fi)
-		_ = batch.FlushIfFull()
+		if err := batch.FlushIfFull(); err != nil {
+			return err
+		}
 	}
 	if err := batch.Flush(); err != nil {
 		return err
@@ -157,6 +181,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 	deleted, err := delQueue.flush()
 	if err != nil {
 		f.sl.WarnContext(ctx, "Failed to revert directories", slogutil.Error(err))
+		if f.policy != nil && revertErr == nil {
+			revertErr = err
+		}
 	}
 	now := time.Now()
 	for _, dir := range deleted {
@@ -169,21 +196,31 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			Version:    protocol.Vector{},
 		})
 	}
-	_ = batch.Flush()
+	if err := batch.Flush(); err != nil {
+		return err
+	}
 
 	// We will likely have changed our local index, but that won't trigger a
 	// pull by itself. Make sure we schedule one so that we start
 	// downloading files.
 	f.SchedulePull()
 
-	return nil
+	return revertErr
+}
+
+func (f *receiveOnlyFolder) revertItem(fi protocol.FileInfo, scanChan chan<- string) error {
+	if f.policy != nil && fi.Type == protocol.FileInfoTypeFile {
+		h, err := f.beginHandoff(ReceiveChange{Action: ReceiveRevert, Current: fi}, scanChan)
+		return h.finish(err)
+	}
+	return f.deleteItemOnDisk(fi, scanChan)
 }
 
 // deleteQueue handles deletes by delegating to a handler and queuing
 // directories for last.
 type deleteQueue struct {
 	handler interface {
-		deleteItemOnDisk(item protocol.FileInfo, scanChan chan<- string) error
+		revertItem(item protocol.FileInfo, scanChan chan<- string) error
 		deleteDirOnDisk(dir string, scanChan chan<- string) error
 	}
 	ignores  *ignore.Matcher
@@ -205,7 +242,7 @@ func (q *deleteQueue) handle(fi protocol.FileInfo) (bool, error) {
 	}
 
 	// Kill it.
-	err := q.handler.deleteItemOnDisk(fi, q.scanChan)
+	err := q.handler.revertItem(fi, q.scanChan)
 	return true, err
 }
 
