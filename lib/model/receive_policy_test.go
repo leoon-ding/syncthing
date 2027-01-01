@@ -466,7 +466,8 @@ func TestReceivePolicyDeleteBatch(t *testing.T) {
 func TestReceivePolicyRevert(t *testing.T) {
 	dir := t.TempDir()
 	denied := true
-	p := &testReceivePolicy{prepare: func(c ReceiveChange) (ReceiveHandoff, error) {
+	committed := make(chan protocol.FileInfo, 8)
+	p := &testReceivePolicy{committed: committed, prepare: func(c ReceiveChange) (ReceiveHandoff, error) {
 		if c.Action != ReceiveRevert {
 			return ReceiveHandoff{}, errors.New("wrong action")
 		}
@@ -483,9 +484,37 @@ func TestReceivePolicyRevert(t *testing.T) {
 	must(t, os.MkdirAll(filepath.Dir(slot), 0o700))
 	must(t, os.WriteFile(slot, []byte("legacy"), 0o600))
 	must(t, m.ScanFolder(f.ID))
+	before := make(map[string]int64)
+	for _, name := range []string{"a", "b", "c"} {
+		fi, ok := m.testCurrentFolderFile(f.ID, name)
+		if !ok {
+			t.Fatal("missing local addition", name)
+		}
+		before[name] = fi.Sequence
+	}
+	checkCommitted := func(names ...string) {
+		t.Helper()
+		seen := make(map[string]bool)
+		for len(committed) != 0 {
+			fi := <-committed
+			if !fi.Deleted || !fi.Version.IsEmpty() || fi.Sequence != before[fi.Name] || seen[fi.Name] {
+				t.Fatalf("unexpected Revert commit: %v", fi)
+			}
+			seen[fi.Name] = true
+		}
+		if len(seen) != len(names) {
+			t.Fatalf("Revert committed %v, want %v", seen, names)
+		}
+		for _, name := range names {
+			if !seen[name] {
+				t.Fatal("missing Revert commit", name)
+			}
+		}
+	}
 	if err := f.doInSync(f.revert); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("revert: %v", err)
 	}
+	checkCommitted("a", "c")
 	for _, name := range []string{"a", "c"} {
 		requireBody(t, filepath.Join(dir, name), name)
 		if fi, ok := m.testCurrentFolderFile(f.ID, name); ok && !fi.Deleted {
@@ -495,6 +524,7 @@ func TestReceivePolicyRevert(t *testing.T) {
 	requireBody(t, filepath.Join(f.Path, "b"), "b")
 	denied = false
 	must(t, f.doInSync(f.revert))
+	checkCommitted("b")
 	requireBody(t, filepath.Join(dir, "b"), "b")
 	requireBody(t, slot, "legacy")
 }
