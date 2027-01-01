@@ -1794,6 +1794,7 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 		return fmt.Errorf("setting metadata: %w", err)
 	}
 
+	var readOnlyTarget bool
 	if stat, err := f.mtimefs.Lstat(file.Name); err == nil {
 		// There is an old file or directory already in place. We need to
 		// handle that.
@@ -1815,6 +1816,8 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 			err = f.deleteItemOnDisk(curFile, scanChan)
 		} else if !stat.IsRegular() {
 			return errModified
+		} else {
+			readOnlyTarget = build.IsWindows && stat.Mode()&0o200 == 0
 		}
 		if err != nil {
 			return fmt.Errorf("moving for conflict: %w", err)
@@ -1830,6 +1833,9 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 		// RenameOrCopy may remove the destination before attempting a
 		// rename on Windows or on a copy fallback. Never pre-unlink it.
 		err = f.inWritableDir(func(path string) error {
+			if readOnlyTarget {
+				return replaceReadOnly(f.mtimefs, tempName, path)
+			}
 			return f.mtimefs.Rename(tempName, path)
 		}, file.Name)
 	} else {
@@ -1844,6 +1850,35 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 
 	// Record the updated file in the index
 	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleFile}
+	return nil
+}
+
+// Windows refuses to rename over a read-only file. Never unlink the old
+// file or restore its permissions onto a different occupant after failure.
+func replaceReadOnly(filesystem fs.Filesystem, from, to string) error {
+	before, err := fs.SnapshotMoveSource(filesystem, to)
+	if err != nil {
+		return err
+	}
+	if before.Mode()&0o200 != 0 {
+		return errModified
+	}
+	if err := filesystem.Chmod(to, before.Mode()|0o200); err != nil {
+		return fmt.Errorf("making replacement target writable: %w", err)
+	}
+	if err := filesystem.Rename(from, to); err != nil {
+		current, statErr := fs.SnapshotMoveSource(filesystem, to)
+		if statErr != nil {
+			return errors.Join(err, statErr)
+		}
+		if !filesystem.SameFile(before, current) {
+			return errors.Join(err, errModified)
+		}
+		if restoreErr := filesystem.Chmod(to, before.Mode()); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restoring read-only target: %w", restoreErr))
+		}
+		return err
+	}
 	return nil
 }
 

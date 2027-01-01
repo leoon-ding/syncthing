@@ -202,8 +202,17 @@ type blockedRenameFS struct{ fs.Filesystem }
 func (blockedRenameFS) Rename(string, string) error { return os.ErrPermission }
 
 func TestReceivePolicyReplacementFailure(t *testing.T) {
+	t.Run("writable", func(t *testing.T) { testReplacementFailure(t, false) })
+	t.Run("read-only", func(t *testing.T) { testReplacementFailure(t, true) })
+}
+
+func testReplacementFailure(t *testing.T, readOnly bool) {
+	t.Helper()
 	m, f := receiveModel(t, func(string, string) (ReceivePolicy, error) { return &testReceivePolicy{}, nil })
 	writeFile(t, f.mtimefs, "x", []byte("old"))
+	if readOnly {
+		must(t, f.mtimefs.Chmod("x", 0o444))
+	}
 	must(t, m.ScanFolder(f.ID))
 	m.cancel()
 	<-m.stopped
@@ -212,6 +221,7 @@ func TestReceivePolicyReplacementFailure(t *testing.T) {
 		t.Fatal("missing current file")
 	}
 	target := cur
+	target.Permissions |= 0o200
 	target.Version = cur.Version.Update(device1.Short())
 	tmp := fs.TempName("x")
 	writeFile(t, f.mtimefs, tmp, []byte("new"))
@@ -224,11 +234,45 @@ func TestReceivePolicyReplacementFailure(t *testing.T) {
 	}
 	requireBody(t, filepath.Join(f.Path, "x"), "old")
 	requireBody(t, filepath.Join(f.Path, tmp), "new")
+	if readOnly {
+		info, err := original.Lstat("x")
+		must(t, err)
+		if info.Mode()&0o200 != 0 {
+			t.Fatal("failed replacement left old file writable")
+		}
+	}
 	f.mtimefs = original
 	must(t, f.performFinish(target, cur, true, tmp, updates, scans))
 	requireBody(t, filepath.Join(f.Path, "x"), "new")
 	if len(updates) != 1 {
 		t.Fatalf("queued %d updates", len(updates))
+	}
+}
+
+type swappedTargetFS struct{ fs.Filesystem }
+
+func (f swappedTargetFS) Rename(_, to string) error {
+	if err := f.Filesystem.Rename(to, "previous"); err != nil {
+		return err
+	}
+	if err := f.Filesystem.Rename("other", to); err != nil {
+		return err
+	}
+	return os.ErrPermission
+}
+
+func TestReceivePolicyReplacementTargetChanged(t *testing.T) {
+	filesystem := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+	writeFilePerm(t, filesystem, "x", []byte("old"), 0o444)
+	writeFilePerm(t, filesystem, "other", []byte("other"), 0o644)
+	err := replaceReadOnly(swappedTargetFS{filesystem}, "tmp", "x")
+	if !errors.Is(err, os.ErrPermission) || !errors.Is(err, errModified) {
+		t.Fatalf("replacement error: %v", err)
+	}
+	info, err := filesystem.Lstat("x")
+	must(t, err)
+	if info.Mode()&0o200 == 0 {
+		t.Fatal("changed permissions of an unrelated replacement")
 	}
 }
 
