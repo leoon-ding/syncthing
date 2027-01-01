@@ -50,6 +50,7 @@ const (
 	ReceiveRevert                // locally added item discarded by Revert
 )
 
+// ReceiveChange describes a pending change to the current item.
 // Target is the desired revision at Current.Name (empty for a local
 // revert). RenameTo identifies the other leg of a rename shortcut.
 type ReceiveChange struct {

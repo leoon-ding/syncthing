@@ -452,7 +452,11 @@ func (m *model) addAndStartFolderLockedWithIgnores(cfg config.FolderConfiguratio
 
 	p := folderFactory(m, ignores, cfg, ver, m.evLogger, m.folderIOLimiter)
 	if cfg.Type == config.FolderTypeReceiveOnly {
-		p.(*receiveOnlyFolder).receiveBinding = binding
+		receiver, ok := p.(*receiveOnlyFolder)
+		if !ok {
+			panic("receive-only folder factory returned an unexpected type")
+		}
+		receiver.receiveBinding = binding
 	}
 	m.folderRunners.Add(folder, p)
 

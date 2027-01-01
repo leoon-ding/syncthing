@@ -44,6 +44,7 @@ type folder struct {
 	stateTracker
 	config.FolderConfiguration
 	*stats.FolderStatisticsReference
+	receiveBinding
 
 	ioLimiter *semaphore.Semaphore
 
@@ -88,7 +89,6 @@ type folder struct {
 
 	puller    puller
 	versioner versioner.Versioner
-	receiveBinding
 
 	warnedKqueue bool
 }

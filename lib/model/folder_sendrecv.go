@@ -855,7 +855,7 @@ func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, s
 	info, err := f.mtimefs.Lstat(file.Name)
 	if err != nil {
 		if fs.IsNotExist(err) {
-			return nil, nil
+			return nil, nil //nolint:nilnil // An absent path needs no handoff before link creation.
 		}
 		return nil, err
 	}
@@ -950,24 +950,25 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 }
 
 func (f *sendReceiveFolder) finishDelete(file protocol.FileInfo, err error) {
-	kind := "file"
-	if file.IsSymlink() {
-		kind = "symlink"
-	}
 	if err != nil {
 		f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
-		slog.Info("Failed to delete "+kind, f.LogAttr(), file.LogAttr(), slogutil.Error(err))
+		if file.IsSymlink() {
+			slog.Info("Failed to delete symlink", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
+		} else {
+			slog.Info("Failed to delete file", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
+		}
+	} else if file.IsSymlink() {
+		slog.Info("Deleted symlink", f.LogAttr(), file.LogAttr())
 	} else {
-		slog.Info("Deleted "+kind, f.LogAttr(), file.LogAttr())
+		slog.Info("Deleted file", f.LogAttr(), file.LogAttr())
 	}
-	f.evLogger.Log(events.ItemFinished, map[string]interface{}{
+	f.evLogger.Log(events.ItemFinished, map[string]any{
 		"folder": f.folderID,
 		"item":   file.Name,
 		"error":  events.Error(err),
 		"type":   "file",
 		"action": "delete",
 	})
-
 }
 
 func (f *sendReceiveFolder) deleteFileOrQueue(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, batch *deleteBatch) {
