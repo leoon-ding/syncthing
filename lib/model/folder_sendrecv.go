@@ -950,16 +950,17 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 }
 
 func (f *sendReceiveFolder) finishDelete(file protocol.FileInfo, err error) {
-	if err != nil {
+	switch {
+	case err != nil:
 		f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
 		if file.IsSymlink() {
 			slog.Info("Failed to delete symlink", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
 		} else {
 			slog.Info("Failed to delete file", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
 		}
-	} else if file.IsSymlink() {
+	case file.IsSymlink():
 		slog.Info("Deleted symlink", f.LogAttr(), file.LogAttr())
-	} else {
+	default:
 		slog.Info("Deleted file", f.LogAttr(), file.LogAttr())
 	}
 	f.evLogger.Log(events.ItemFinished, map[string]any{
