@@ -53,6 +53,7 @@ const (
 
 type Options struct {
 	FolderAccess          *model.FolderAccess
+	BindReceiveFolder     model.ReceiveFolderBinder
 	AuditWriter           io.Writer
 	NoUpgrade             bool
 	ProfilerAddr          string
@@ -254,7 +255,10 @@ func (a *App) startup() error {
 	}
 
 	keyGen := protocol.NewKeyGenerator()
-	m := model.NewModel(a.cfg, a.myID, a.sdb, protectedFiles, a.evLogger, keyGen, a.opts.FolderAccess)
+	m := model.NewModelWithOptions(a.cfg, a.myID, a.sdb, protectedFiles, a.evLogger, keyGen, model.Options{
+		FolderAccess:      a.opts.FolderAccess,
+		BindReceiveFolder: a.opts.BindReceiveFolder,
+	})
 	a.Internals = newInternals(m)
 
 	a.mainService.Add(m)

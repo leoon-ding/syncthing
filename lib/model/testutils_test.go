@@ -254,7 +254,7 @@ func folderIgnoresAlwaysReload(t testing.TB, m *testModel, fcfg config.FolderCon
 	m.removeFolder(fcfg)
 	ignores := ignore.New(fcfg.Filesystem(), ignore.WithCache(true), ignore.WithChangeDetector(newAlwaysChanged()))
 	m.mut.Lock()
-	m.addAndStartFolderLockedWithIgnores(fcfg, ignores)
+	m.addAndStartFolderLockedWithIgnores(fcfg, ignores, receiveBinding{})
 	m.mut.Unlock()
 }
 

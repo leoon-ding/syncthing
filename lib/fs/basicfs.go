@@ -209,6 +209,65 @@ func (f *BasicFilesystem) Rename(oldpath, newpath string) error {
 	return os.Rename(oldpath, newpath)
 }
 
+// SnapshotMoveSource fixes the identity before the owner persists an intent.
+// Windows loads file IDs lazily on the first SameFile call.
+func SnapshotMoveSource(filesystem Filesystem, name string) (FileInfo, error) {
+	info, err := filesystem.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if virtual, ok := info.(mtimeFileInfo); ok {
+		info = virtual.FileInfo
+	}
+	if !info.IsRegular() || !filesystem.SameFile(info, info) {
+		return nil, errors.New("cannot identify regular file for handoff")
+	}
+	return info, nil
+}
+
+// MoveToExclusive moves a previously checked regular file to an absolute
+// destination in a private directory owned by the embedding application.
+// Never replace an existing destination or switch to copy-and-delete. The
+// caller must protect the private directory from concurrent modification.
+func MoveToExclusive(filesystem Filesystem, name, destination string, expected FileInfo) error {
+	basic, ok := unwrapFilesystem[*BasicFilesystem](filesystem)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	source, err := basic.rooted(name)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(destination) || filepath.Clean(destination) != destination {
+		return os.ErrInvalid
+	}
+	rel, err := filepath.Rel(basic.URI(), destination)
+	if err != nil || filepath.IsLocal(rel) {
+		return os.ErrInvalid
+	}
+	parent, err := os.Lstat(filepath.Dir(destination))
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir() {
+		return os.ErrInvalid
+	}
+	current, err := basic.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !current.IsRegular() || !basic.SameFile(expected, current) {
+		return errors.New("source changed during handoff")
+	}
+	if err := renameExclusive(source, destination); err != nil {
+		return err
+	}
+	if c, ok := unwrapFilesystem[*caseFilesystem](filesystem); ok {
+		c.dropCache()
+	}
+	return nil
+}
+
 func (f *BasicFilesystem) Stat(name string) (FileInfo, error) {
 	name, err := f.rooted(name)
 	if err != nil {
