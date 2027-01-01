@@ -36,8 +36,10 @@ type ReceivePolicy interface {
 	// Prepare must persist ownership of a fresh, private destination before
 	// returning. Only regular files needing protection reach this method.
 	Prepare(ReceiveChange) (ReceiveHandoff, error)
-	// Committed reports successful pull index updates, including directory
-	// boundaries. This is a wakeup, never the sole recovery record.
+	// Committed reports successful pull and Revert index updates before
+	// the next pull. Tombstones for ReceiveRevert handoffs carry the
+	// original local sequence, before the index assigns a new one.
+	// This is a wakeup, never the sole recovery record.
 	Committed([]protocol.FileInfo)
 }
 

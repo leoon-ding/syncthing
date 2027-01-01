@@ -93,6 +93,11 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
 		err := f.updateLocalsFromScanning(files)
 		if f.policy != nil {
+			// Give the owner a chance to record the local tombstone before
+			// the next pull replaces it. Finish only acknowledged the move.
+			if err == nil {
+				f.policy.Committed(files)
+			}
 			return err
 		}
 		return nil
